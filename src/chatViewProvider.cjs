@@ -108,6 +108,10 @@ function simplifyHistoryForDisplay(history) {
 // Settings the panel's Settings tab may change, with the values each accepts.
 const oneOf = (...vals) => (v) => vals.includes(v);
 const PANEL_SETTINGS = {
+  provider: oneOf('ollama', 'openai-compatible'),
+  host: (v) => typeof v === 'string' && v.length > 0 && v.length < 1000,
+  model: (v) => typeof v === 'string' && v.length > 0 && v.length < 300,
+  apiKey: (v) => typeof v === 'string' && v.length < 2000,
   approvalPolicy: oneOf('untrusted', 'on-request', 'never'),
   sandboxMode: oneOf('read-only', 'workspace-write', 'danger-full-access'),
   toolCalling: oneOf('auto', 'native', 'text'),

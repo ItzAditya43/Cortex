@@ -172,13 +172,15 @@ function activate(context) {
       }
       if (models.length === 0) {
         vscode.window.showWarningMessage(
-          `No models found on ${host}. Pull one first, e.g. "ollama pull qwen2.5-coder".`
+          provider === 'ollama'
+            ? `No models found on ${host}. Pull one first, e.g. "ollama pull qwen2.5-coder".`
+            : `No models were listed by ${host}. Enter the exact model ID from your provider.`
         );
         return;
       }
       const picked = await vscode.window.showQuickPick(
         models.map((m) => ({ label: m.name, description: formatSize(m.size) })),
-        { placeHolder: 'Select an Ollama model' }
+        { placeHolder: provider === 'ollama' ? 'Select an Ollama model' : 'Select a model from this API' }
       );
       if (picked) {
         await c.update('model', picked.label, vscode.ConfigurationTarget.Global);
@@ -444,22 +446,53 @@ function activate(context) {
   context.subscriptions.push(
     vscode.commands.registerCommand('cortex.setup', async () => {
       const c = vscode.workspace.getConfiguration('cortex');
-      const host = await vscode.window.showInputBox({ prompt: 'Where is Ollama running?', value: c.get('host') });
+      const backend = await vscode.window.showQuickPick(
+        [
+          { label: 'Ollama', description: 'Run a model locally', value: 'ollama' },
+          { label: 'OpenAI-compatible API', description: 'OpenAI, OpenRouter, Groq, and compatible providers', value: 'openai-compatible' },
+        ],
+        { placeHolder: 'Choose where Cortex should run its model' }
+      );
+      if (!backend) return;
+      const previousProvider = c.get('provider') || 'ollama';
+      const provider = backend.value;
+      const host = await vscode.window.showInputBox({
+        prompt: provider === 'ollama' ? 'Where is Ollama running?' : 'API base URL (see your provider documentation)',
+        value: previousProvider === provider
+          ? c.get('host')
+          : (provider === 'ollama' ? 'http://localhost:11434' : 'https://api.openai.com'),
+      });
       if (host === undefined) return;
+
+      let apiKey;
+      if (provider === 'openai-compatible') {
+        apiKey = await vscode.window.showInputBox({ prompt: 'API key (leave blank if not required)', password: true, ignoreFocusOut: true });
+        if (apiKey === undefined) return;
+      }
+
+      // Commit the connection settings only after the user completes the
+      // prompts, so cancelling setup never leaves a half-switched backend.
+      await c.update('provider', provider, vscode.ConfigurationTarget.Global);
       await c.update('host', host, vscode.ConfigurationTarget.Global);
+      if (apiKey) await c.update('apiKey', apiKey, vscode.ConfigurationTarget.Global);
 
       let models = [];
       try {
-        models = (await listModels({ host, provider: 'ollama' })).map((m) => m.name);
-      } catch {
-        vscode.window.showWarningMessage(`Cortex: could not reach Ollama at ${host}. Start it with "ollama serve", then run Setup again.`);
-        return;
+        models = (await listModels({ host, provider, apiKey: c.get('apiKey') || '' })).map((m) => m.name);
+      } catch (error) {
+        if (provider === 'ollama') {
+          vscode.window.showWarningMessage(`Cortex: could not reach Ollama at ${host}. Start it with "ollama serve", then run Setup again.`);
+          return;
+        }
+        logger.log(`Could not list API models from ${host}: ${error.message}`);
       }
-      if (models.length === 0) {
+      if (models.length === 0 && provider === 'ollama') {
         vscode.window.showWarningMessage('Cortex: no models installed. Try "ollama pull qwen2.5-coder:7b", then run Setup again.');
         return;
       }
-      const model = await vscode.window.showQuickPick(models, { placeHolder: 'Which model should Cortex use?' });
+      const model = models.length
+        ? await vscode.window.showQuickPick(models, { placeHolder: 'Which model should Cortex use?' })
+        : await vscode.window.showInputBox({ prompt: 'Enter the exact model ID from your API provider', value: c.get('model') || '' });
       if (!model) return;
       await c.update('model', model, vscode.ConfigurationTarget.Global);
 

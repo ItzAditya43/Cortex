@@ -189,6 +189,8 @@ svg.ico { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColo
 .attached-chip::before { content: '+ '; color: var(--faint); }
 
 .msg.assistant { padding: 2px 0 0 16px; border-left: 0; }
+.msg.assistant { font-size: 13.5px; line-height: 1.68; }
+.msg.assistant .md-p, .msg.assistant .md-list { max-width: 78ch; }
 .md-p { margin: 0 0 8px; }
 .md-p:last-child { margin-bottom: 0; }
 .md-br { height: 6px; }
@@ -481,12 +483,13 @@ kbd { font-family: var(--mono); font-size: 10.5px; padding: 0 4px; border: 1px s
 .row + .row { border-top: 1px dotted var(--rule); }
 .row-text { flex: 1 1 auto; min-width: 0; }
 .row-label { font-size: 12.5px; }
-.row-desc { color: var(--muted); font-size: 11.5px; line-height: 1.35; }
-.row-control { flex: 0 0 auto; max-width: 52%; display: flex; align-items: center; justify-content: flex-end; }
+.row-desc { color: var(--muted); font-size: 12px; line-height: 1.45; }
+.row-control { flex: 0 1 54%; max-width: 54%; min-width: 120px; display: flex; align-items: center; justify-content: flex-end; }
 .row-control select, .row-control input { min-width: 110px; }
+.row-control input[type='password'], .row-control input[type='text'] { width: 100%; }
 .row-control input[type='number'] { width: 64px; min-width: 0; text-align: right; }
 .row.stack { flex-direction: column; align-items: stretch; gap: 5px; }
-.row.stack .row-control { max-width: none; }
+.row.stack .row-control { flex: 1 1 auto; width: 100%; max-width: none; min-width: 0; }
 .row-value { font-family: var(--mono); font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; display: block; }
 
 /* A switch is a two-state lamp with its state spelled out. */

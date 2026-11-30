@@ -187,6 +187,21 @@ test('clicking the model badge opens the model picker', () => {
   assert.ok(ui.sent.some((m) => m.type === 'selectModel'));
 });
 
+test('provider settings expose API presets and keep model choice live', () => {
+  const ui = openPanel();
+  ui.post({ type: 'config', provider: 'ollama', host: 'http://localhost:11434', model: 'qwen2.5-coder:7b' });
+  ui.$('#settings-btn').click();
+
+  const provider = ui.$('#panel-settings select');
+  assert.ok([...provider.options].some((option) => option.textContent === 'OpenRouter'));
+  provider.value = 'OpenAI';
+  provider.dispatchEvent(new ui.window.Event('change'));
+
+  assert.ok(ui.sent.some((message) => message.type === 'setSetting' && message.key === 'provider' && message.value === 'openai-compatible'));
+  assert.ok(ui.sent.some((message) => message.type === 'setSetting' && message.key === 'host' && message.value === 'https://api.openai.com'));
+  assert.ok(!ui.sent.some((message) => message.type === 'setSetting' && message.key === 'model'), 'the live provider model list, not a stale preset ID, determines the model');
+});
+
 test('prose before a tool call survives even when the call arrives before a frame renders', () => {
   const ui = openPanel();
   ui.post({ type: 'token', text: 'Checking the config first.\nTOOL_CALL: {"name": "read_file"' });

@@ -219,12 +219,12 @@
         "cortex.host": {
           "type": "string",
           "default": "http://localhost:11434",
-          "description": "Base URL of the model server: your Ollama server, or the base URL of an openai-compatible API (e.g. https://api.openai.com, https://openrouter.ai/api)."
+          "description": "Base URL of Ollama or an OpenAI-compatible API endpoint. Use the API provider’s documented base URL."
         },
         "cortex.model": {
           "type": "string",
           "default": "qwen2.5-coder:3b",
-          "description": "Model to use for the agent. For Ollama it must match a pulled model name/tag (see `ollama list`); for an openai-compatible server, the model id it expects."
+          "description": "Model to use for the agent. For Ollama, use a pulled model name/tag; for an API provider, use the exact model ID it expects."
         },
         "cortex.toolCalling": {
           "type": "string",
@@ -311,7 +311,7 @@
             "openai-compatible"
           ],
           "default": "ollama",
-          "description": "Which backend to send chat requests to. \"openai-compatible\" works with OpenAI, OpenRouter, Groq, LM Studio, vLLM, llama.cpp, or any server exposing /v1/chat/completions — set cortex.host to its base URL and cortex.apiKey to your key."
+          "description": "Which backend to send chat requests to. \"openai-compatible\" works with services exposing /v1/chat/completions, including OpenAI, OpenRouter, Groq, DeepSeek, Mistral, Together AI, Fireworks, Cerebras, xAI, LM Studio, vLLM, llama.cpp, and custom gateways. Set cortex.host, cortex.model, and cortex.apiKey as required."
         },
         "cortex.apiKey": {
           "type": "string",
@@ -441,7 +441,7 @@
           {
             "id": "ollama",
             "title": "Install and start Ollama",
-            "description": "Cortex talks to Ollama on your own machine. Install it from https://ollama.com, then run `ollama serve`.\n[Check connection](command:cortex.setup)",
+            "description": "Connect local Ollama or configure an OpenAI-compatible API in Settings → Model. API providers need a base URL, model ID, and usually an API key.\n[Run setup](command:cortex.setup)",
             "media": {
               "markdown": "media/walkthrough-ollama.md"
             }
@@ -475,12 +475,12 @@
     ]
   },
   "scripts": {
-    "package": "@vscode/vsce package --no-dependencies",
-    "publish": "@vscode/vsce publish --no-dependencies",
+    "package": "vsce package --no-dependencies",
+    "publish": "vsce publish --no-dependencies",
     "test": "node --test test/*.test.cjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "eval": "node eval/run.cjs",
-    "reinstall": "@vscode/vsce package --no-dependencies --out /tmp/cortex.vsix && code --install-extension /tmp/cortex.vsix --force",
+    "reinstall": "vsce package --no-dependencies --out /tmp/cortex.vsix && code --install-extension /tmp/cortex.vsix --force",
     "test:watch": "node --test --watch test/",
     "test:integration": "env -u ELECTRON_RUN_AS_NODE xvfb-run -a node test/integration/runTest.cjs",
     "test:all": "npm test && npm run test:integration"

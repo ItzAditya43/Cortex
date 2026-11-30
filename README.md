@@ -2,6 +2,35 @@
 
 **An autonomous coding agent for VS Code and your terminal.**
 
+Give Cortex a coding task. It investigates your workspace, proposes a plan,
+edits files with reviewable diffs, runs commands with your chosen approval
+rules, and reports what changed. Use a local Ollama model or connect an API
+provider with an OpenAI-compatible chat completions endpoint.
+
+### Quick start
+
+1. Install Cortex from the VS Code Extensions view (`ItzAditya43.cortex`).
+2. Open a project folder and open the Cortex sidebar.
+3. In **Settings → Model**, choose Ollama or an API provider. For an API,
+   enter the endpoint, model ID, and API key when required.
+4. Select **Change…** to check available models, then describe a task.
+
+API calls go to the endpoint you configure. Check your provider's pricing and
+data handling terms before using a hosted model. With Ollama, inference stays
+local unless you choose one of its cloud models.
+
+### API providers
+
+Cortex supports Ollama directly and any service that implements the
+OpenAI-compatible `/v1/chat/completions` API. The Settings panel includes
+presets for OpenAI, OpenRouter, Groq, DeepSeek, Mistral, Together AI,
+Fireworks AI, Cerebras, and xAI.
+Choose **Custom OpenAI-compatible endpoint** for compatible gateways,
+Azure-style deployments, LM Studio, vLLM, llama.cpp, or another server.
+Provider model IDs and compatibility can change; use the exact model ID and
+endpoint shown in your provider's current API documentation. Native APIs that
+do not expose this wire format need an adapter before Cortex can use them.
+
 Cortex reads, writes, and runs your code, and carries a task through to the
 end: find the code, change it, run the tests, fix what broke, report back.
 It comes in two forms that share one engine, one history and one set of

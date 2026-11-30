@@ -1346,6 +1346,57 @@
     const c = config;
     settingsPanel.innerHTML = '';
 
+    // These services expose the OpenAI chat-completions API, so Cortex can
+    // use them through the same adapter. Custom keeps self-hosted endpoints
+    // and compatible gateways available without waiting for a named preset.
+    const apiServices = [
+      ['OpenAI', 'https://api.openai.com'],
+      ['OpenRouter', 'https://openrouter.ai/api'],
+      ['Groq', 'https://api.groq.com/openai'],
+      ['DeepSeek', 'https://api.deepseek.com'],
+      ['Mistral', 'https://api.mistral.ai'],
+      ['Together AI', 'https://api.together.xyz'],
+      ['Fireworks AI', 'https://api.fireworks.ai/inference'],
+      ['Cerebras', 'https://api.cerebras.ai'],
+      ['xAI', 'https://api.x.ai'],
+      ['Custom OpenAI-compatible endpoint', ''],
+    ];
+    const isOllama = (c.provider || 'ollama') === 'ollama';
+    const preset = apiServices.find(([, host]) => host && host === c.host);
+    const providerSelect = selectEl(
+      isOllama ? 'ollama' : (preset?.[0] || 'custom'),
+      [['ollama', 'Ollama (local)'], ...apiServices.map(([name]) => [name === 'Custom OpenAI-compatible endpoint' ? 'custom' : name, name])],
+      (value) => {
+        if (value === 'ollama') {
+          set('provider', 'ollama');
+          set('host', 'http://localhost:11434');
+          return;
+        }
+        set('provider', 'openai-compatible');
+        const selected = apiServices.find(([name]) => (name === 'Custom OpenAI-compatible endpoint' ? 'custom' : name) === value);
+        if (selected?.[1]) {
+          set('host', selected[1]);
+        }
+      }
+    );
+    const hostInput = document.createElement('input');
+    hostInput.type = 'text';
+    hostInput.value = c.host || '';
+    hostInput.placeholder = isOllama ? 'http://localhost:11434' : 'https://your-provider.example/v1';
+    hostInput.addEventListener('change', () => set('host', hostInput.value.trim()));
+    const modelInput = document.createElement('input');
+    modelInput.type = 'text';
+    modelInput.value = c.model || '';
+    modelInput.placeholder = 'Provider model ID';
+    modelInput.addEventListener('change', () => set('model', modelInput.value.trim()));
+    const keyInput = document.createElement('input');
+    keyInput.type = 'password';
+    keyInput.autocomplete = 'off';
+    keyInput.value = c.apiKey || '';
+    keyInput.placeholder = isOllama ? 'Not needed for local Ollama' : 'API key (leave blank if not required)';
+    keyInput.disabled = isOllama;
+    keyInput.addEventListener('change', () => set('apiKey', keyInput.value));
+
     const modelBtn = document.createElement('button');
     modelBtn.className = 'btn';
     modelBtn.textContent = 'Change…';
@@ -1360,11 +1411,10 @@
         )
       );
     }
-    const where = document.createElement('span');
-    where.className = 'row-value';
-    where.textContent = c.host || '';
-    where.title = c.host || '';
-    modelRows.push(settingRow('Provider', c.provider === 'openai-compatible' ? 'OpenAI-compatible API' : 'Ollama', where));
+    modelRows.push(settingRow('Provider', 'Choose a hosted API or local Ollama. API providers need an endpoint, model ID, and often a key.', providerSelect, true));
+    modelRows.push(settingRow('API endpoint', 'OpenAI-compatible chat completions URL. Use Custom for gateways and self-hosted servers.', hostInput, true));
+    modelRows.push(settingRow('Model ID', 'The exact model name your provider accepts.', modelInput, true));
+    modelRows.push(settingRow('API key', 'Stored in VS Code user settings and sent as a Bearer token.', keyInput, true));
     modelRows.push(
       settingRow(
         'Tool calling',
