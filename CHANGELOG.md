@@ -2,6 +2,22 @@
 
 All notable changes to Cortex are documented here.
 
+## [0.4.1] — 2026-12-25
+
+### Added
+- **`append_to_file`** adds lines at the end of a file and cannot touch what
+  is already in it. Small models asked to add a line used to replace the last
+  one instead.
+
+### Fixed
+- **An edit with its replacement text missing deleted the matched text.** It
+  is now refused; deleting takes an explicit empty replacement.
+- **A turn no longer ends on a file it left broken.** The model is shown what
+  does not parse, with the line of the bracket that was never closed, and
+  asked to fix it (twice at most). The message no longer carries a temporary
+  file path and Node's own stack.
+- "Add … to notes.md" is no longer saved as a note to self and reported as done.
+
 ## [0.4.0] — 2026-12-25
 
 ### Added

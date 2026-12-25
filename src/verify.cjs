@@ -13,6 +13,57 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
+// The last bracket that is opened and never closed, as "the { on line 1 (…)".
+// Strings, comments and template text are skipped. A regex literal holding a
+// bracket can mislead this, so it only words a hint for an error Node already
+// found, and says nothing when the brackets do not add up.
+function unclosedBracket(code) {
+  const open = [];
+  const pairs = { '}': '{', ')': '(', ']': '[' };
+  let line = 1;
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i];
+    if (c === '\n') line++;
+    else if (c === '/' && code[i + 1] === '/') {
+      while (i + 1 < code.length && code[i + 1] !== '\n') i++;
+    } else if (c === '/' && code[i + 1] === '*') {
+      const end = code.indexOf('*/', i + 2);
+      if (end === -1) return null;
+      line += code.slice(i, end).split('\n').length - 1;
+      i = end + 1;
+    } else if (c === '"' || c === "'" || c === '`') {
+      for (i++; i < code.length && code[i] !== c; i++) {
+        if (code[i] === '\\') i++;
+        if (code[i] === '\n') line++;
+      }
+    } else if ('{(['.includes(c)) open.push({ c, line });
+    else if (pairs[c]) {
+      if (open.pop()?.c !== pairs[c]) return null;
+    }
+  }
+  const last = open.pop();
+  if (!last) return null;
+  const text = code.split('\n')[last.line - 1].trim().slice(0, 80);
+  return { bracket: last.c, close: { '{': '}', '(': ')', '[': ']' }[last.c], line: last.line, text };
+}
+
+// Node reports the temp file's path and its own stack. Neither means anything
+// to the model or the user, and a small model repeated them as its answer.
+// Kept: the line, the code there, and the error. "Unexpected end of input"
+// says where parsing gave up, not what is missing, so that is spelled out.
+function readableError(stderr, tmp, code) {
+  const text = String(stderr).split(tmp).join('line').replace(/^line:(\d+)/m, 'line $1:');
+  const lines = text.split('\n').filter((l) => l.trim() && !/^\s+at /.test(l) && !/^Node\.js v/.test(l));
+  const msg = lines.join('\n').slice(0, 500);
+  if (!/Unexpected end of input/.test(msg)) return msg;
+  const at = unclosedBracket(code);
+  return `${msg}\n${
+    at
+      ? `The ${at.bracket} on line ${at.line} ("${at.text}") is never closed: add the missing ${at.close} where that block should end.`
+      : 'A block opened earlier is never closed: a }, ) or ] is missing.'
+  }`;
+}
+
 function checkJs(content) {
   const tmp = path.join(os.tmpdir(), `cortex-verify-${Date.now()}-${Math.random().toString(36).slice(2)}.js`);
   fs.writeFileSync(tmp, content);
@@ -20,7 +71,7 @@ function checkJs(content) {
     execFileSync(process.execPath, ['--check', tmp], { stdio: 'pipe', timeout: 5000 });
     return { ok: true };
   } catch (err) {
-    return { ok: false, message: String(err.stderr || err.message).slice(0, 500) };
+    return { ok: false, message: readableError(err.stderr || err.message, tmp, content) };
   } finally {
     fs.unlinkSync(tmp);
   }
@@ -75,4 +126,4 @@ function verifySyntax(filePath, content) {
   }
 }
 
-module.exports = { verifySyntax };
+module.exports = { verifySyntax, unclosedBracket };

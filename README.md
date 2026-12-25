@@ -356,6 +356,7 @@ schedules) is under **Settings → Extensions → Cortex**.
 | `search_code` | no | regex search across the workspace (ripgrep when installed), with `glob`, `ignore_case` and `context` options |
 | `find_symbol` / `find_references` | no | definitions and usages, via the language server when available |
 | `diagnostics` | no | the editor's real compiler/linter errors |
+| `append_to_file` | yes (diff shown) | add lines at the end of a file, leaving the rest untouched |
 | `edit_file` / `multi_edit` | yes (diff shown) | replace exact snippets (or every occurrence, with `replace_all`), in one file or atomically across several |
 | `write_file` | yes (diff shown) | create a file or overwrite one fully |
 | `delete_file` / `rename_file` | yes | delete or move a file |

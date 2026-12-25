@@ -164,7 +164,7 @@ ${nativeTools ? NATIVE_PROTOCOL : textProtocol({ root: cwd, ctx })}
 
 ${nativeTools ? HOW_TO_WORK : ''}Guidelines:
 - Always read_file before edit_file or multi_edit, so every old_str matches the file exactly (including whitespace). This applies to EVERY file in a multi_edit — searching for a name is not the same as seeing the line you are about to replace, and a guessed old_str is the most common way an edit fails.
-- Prefer edit_file for small/targeted changes; use write_file for new files or full rewrites.${nativeTools ? ' For a large file, read just the part you need with read_file offset/limit.' : ''}
+- Prefer edit_file for small/targeted changes; append_to_file to add lines at the end of a file; use write_file for new files or full rewrites.${nativeTools ? ' For a large file, read just the part you need with read_file offset/limit.' : ''}
 - Use search_code to find where things are defined/used before making changes in an unfamiliar codebase.
 - All file paths are relative to the working directory shown above.
 ${

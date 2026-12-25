@@ -384,6 +384,7 @@
     find_references: ['References', 'Searching', 'search'],
     diagnostics: ['Problems', 'Checking problems', 'check'],
     write_file: ['Write', 'Writing file'],
+    append_to_file: ['Add to', 'Editing'],
     edit_file: ['Edit', 'Editing'],
     multi_edit: ['Edit', 'Editing'],
     delete_file: ['Delete', 'Deleting'],
@@ -591,6 +592,7 @@
     const file = typeof args?.path === 'string' ? args.path.split('/').pop() : null;
     if (isCommand(name)) return 'Run this command?';
     if (name === 'write_file') return `Write ${file}?`;
+    if (name === 'append_to_file') return `Add this to ${file}?`;
     if (name === 'edit_file') return `Make this edit to ${file}?`;
     if (name === 'multi_edit') return `Make ${args?.edits?.length || 'these'} edits?`;
     if (name === 'delete_file') return `Delete ${file}?`;
@@ -1433,7 +1435,7 @@
   function renderApprovals(toolNames, enabled) {
     const el = PANELS.approvals;
     el.innerHTML = '<div class="panel-note">Actions switched on here never ask, in this workspace. Destructive commands (rm -rf, sudo, force-push) always do.</div>';
-    const NAMES = { write_file: 'Create or overwrite files', edit_file: 'Edit files', multi_edit: 'Edit several files at once', delete_file: 'Delete files', rename_file: 'Move and rename files', run_command: 'Run any command', run_background: 'Start background processes', stop_background_process: 'Stop background processes', git_commit: 'Commit', notify_webhook: 'Send webhook notifications' };
+    const NAMES = { write_file: 'Create or overwrite files', append_to_file: 'Add to the end of files', edit_file: 'Edit files', multi_edit: 'Edit several files at once', delete_file: 'Delete files', rename_file: 'Move and rename files', run_command: 'Run any command', run_background: 'Start background processes', stop_background_process: 'Stop background processes', git_commit: 'Commit', notify_webhook: 'Send webhook notifications' };
     const card = el.appendChild(h('div', 'card'));
     for (const name of toolNames) card.appendChild(row(NAMES[name] || labelOf(name), '', switchEl(enabled.includes(name), (v) => post('setAutoApproveTool', { name, enabled: v }))));
   }

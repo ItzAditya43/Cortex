@@ -6,6 +6,8 @@
 'use strict';
 
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const { chat } = require('./provider.cjs');
 const { tools, isToolAvailable, apiToolsFor, toolListForPrompt } = require('./tools.cjs');
 const { buildSystemPrompt, loadProjectRules } = require('./systemPrompt.cjs');
@@ -70,6 +72,34 @@ function asksForAction(history) {
   const t = String(last?.content || '').split('<attached_files>')[0];
   if (/\b(?:explain|describe|show me|example|what(?:'s| is| are| does)|why|how (?:do|does|can|would|to)|don't (?:change|write|edit|run)|do not (?:change|write|edit|run)|without (?:changing|editing))\b/i.test(t)) return false;
   return /\b(?:run|execute|create|make|write|add|fix|implement|build|install|solve|update|change|rename|refactor|delete|remove|set ?up)\b/i.test(t);
+}
+
+// The workspace file a request for a change is about, if it names one and is
+// not about memory. "Add a third point to notes.md" got saved as a note to
+// self, and reported as done.
+function fileToChange(history, root) {
+  if (!asksForAction(history)) return null;
+  const last = [...history].reverse().find((m) => m.role === 'user' && !String(m.content || '').startsWith('TOOL_RESULT'));
+  const t = String(last?.content || '').split('<attached_files>')[0];
+  if (/\b(?:remember|memory|memori[sz]e|keep in mind|note (?:that|down|to self)|for (?:next time|future))\b/i.test(t)) return null;
+  for (const word of t.match(/[\w@./-]+\.\w+/g) || []) {
+    const full = path.resolve(root, word);
+    if (full.startsWith(path.resolve(root) + path.sep) && fs.existsSync(full)) return word;
+  }
+  return null;
+}
+
+// What to do about a file that does not parse. A short file is shown as it
+// stands: told to re-read it, small models read it again and again instead.
+function howToRepair(root, file) {
+  let current = '';
+  try {
+    current = fs.readFileSync(path.join(root, file), 'utf8');
+  } catch {
+    return 'Fix this before moving on.';
+  }
+  if (current.length > 3000) return `Fix this before moving on: read ${file} around that line, then correct it with edit_file.`;
+  return `${file} now contains:\n${current}\nFix this before moving on: call write_file with the complete corrected contents of ${file}.`;
 }
 
 // Does the reply end by announcing an action rather than reporting one?
@@ -237,6 +267,10 @@ async function runTurn(opts) {
   let autoCompactions = 0;
   let emptyNudged = false;
   let announceNudged = false;
+  // files this turn left unparseable -> what is wrong with them
+  const broken = new Map();
+  let brokenNudges = 0;
+  let memoryRedirected = false;
   let usedAnyTool = false;
   let parseFailures = 0;
   let stuckOn = null;
@@ -267,6 +301,16 @@ async function runTurn(opts) {
         : `ERROR: unknown tool "${toolCall.name}". Available: ${available.join(', ')}`;
       onToolResult(msg, true, null);
       return { result: msg, isError: true };
+    }
+
+    if (toolCall.name === 'remember' && !usedMutatingTool && !memoryRedirected) {
+      const file = fileToChange(history, root);
+      if (file) {
+        memoryRedirected = true;
+        const msg = `ERROR: not saved. The user asked for a change to ${file}, not for a note in your memory. Change the file: append_to_file adds lines at its end, edit_file changes what is there.`;
+        onToolResult(msg, true, null);
+        return { result: msg, isError: true };
+      }
     }
 
     if (tool.confirm) usedMutatingTool = true; // route to the main model from here on, even if this call gets declined
@@ -424,13 +468,16 @@ async function runTurn(opts) {
     // spends time reviewing the diff, and before it's silently accepted as a
     // successful TOOL_RESULT — local models are more prone to this than
     // Claude/GPT-class models, so this closes a real gap cheaply.
+    /** @type {{ok: boolean, message?: string, file?: string}|null} */
     let verification = null;
+    const checked = [];
     if (snapshot && snapshot.after !== undefined) {
       // multi_edit carries one entry per file; its top-level path is a label.
       for (const f of snapshot.files || [snapshot]) {
         const v = verifySyntax(f.path, f.after);
+        if (v) checked.push([f.path, v]);
         if (v && v.ok === false) {
-          verification = { ...v, message: snapshot.files ? `${f.path}: ${v.message}` : v.message };
+          verification = { ...v, file: f.path, message: snapshot.files ? `${f.path}: ${v.message}` : v.message };
           break;
         }
         if (v) verification = v;
@@ -449,8 +496,15 @@ async function runTurn(opts) {
       isError = true;
     }
 
+    if (!isError) {
+      for (const [file, v] of checked) {
+        if (v.ok === false) broken.set(file, v.message);
+        else broken.delete(file);
+      }
+      if (toolCall.name === 'delete_file') broken.delete(args.path);
+    }
     if (!isError && verification && verification.ok === false) {
-      result += `\n\nSYNTAX WARNING: the file you just wrote does not parse. Details: ${verification.message}\nFix this before moving on — either re-read the file and correct it, or explain the issue to the user.`;
+      result += `\n\nSYNTAX WARNING: the file you just wrote does not parse. Details: ${verification.message}\n\n${howToRepair(root, verification.file || args.path)}`;
     }
     // Real compiler/linter errors from the language server, for the file
     // just edited. verifySyntax only proves the file parses; this catches
@@ -693,6 +747,22 @@ async function runTurn(opts) {
         continue;
       }
 
+      // Finishing with a file that does not parse is never what was asked
+      // for, and small models tend to repeat the warning and stop.
+      if (broken.size && brokenNudges < 2 && !planMode && steps < maxSteps) {
+        brokenNudges++;
+        const [file, message] = [...broken][0];
+        onLog?.(`step ${steps}: turn ending with ${file} not parsing — asking for a fix`);
+        history.push({ role: 'assistant', content: reply });
+        history.push({
+          role: 'user',
+          content:
+            `TOOL_RESULT: Not finished: ${file}, which you edited, does not parse.\n${message}\n\n` +
+            `${howToRepair(root, file)} Call the tool now; do not repeat this message.`,
+        });
+        continue;
+      }
+
       // Before accepting a final answer, if this turn actually changed
       // files, give the project's own test command one chance to catch
       // what pre-diff syntax verification can't (logic errors, broken
@@ -822,4 +892,4 @@ async function runTurn(opts) {
   );
 }
 
-module.exports = { asksForAction, cleanReply, announcesNextStep, runTurn, parseToolCall, parseToolCalls, resolveToolMode, callHeader };
+module.exports = { asksForAction, fileToChange, cleanReply, announcesNextStep, runTurn, parseToolCall, parseToolCalls, resolveToolMode, callHeader };

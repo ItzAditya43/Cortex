@@ -141,6 +141,7 @@ const short = (s, n = 70) => {
 const LABELS = {
   read_file: ['Read', (a) => (Array.isArray(a.path) ? a.path.join(', ') : `${a.path ?? ''}${a.offset ? `:${a.offset}` : ''}`)],
   write_file: ['Write', (a) => a.path],
+  append_to_file: ['Add to', (a) => a.path],
   edit_file: ['Edit', (a) => a.path],
   multi_edit: ['Edit', (a) => [...new Set((a.edits || []).map((e) => e.path))].join(', ')],
   delete_file: ['Delete', (a) => a.path],

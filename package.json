@@ -2,7 +2,7 @@
   "name": "cortex",
   "displayName": "Cortex Coding Agent",
   "description": "An autonomous coding agent for VS Code and the terminal. Reads, edits and runs your code with local Ollama models or any OpenAI-compatible API — private by default, no account needed.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "publisher": "ItzAditya43",
   "license": "MIT",
   "type": "module",

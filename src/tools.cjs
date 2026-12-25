@@ -565,6 +565,23 @@ function unseenOverwrite(root, p, full) {
   }
 }
 
+// The file with `content` added as new lines at the end, whatever the last
+// line ends with, in the file's own line endings.
+function appended(before, content) {
+  const eol = /\r\n/.test(before) ? '\r\n' : '\n';
+  const add = String(content).replace(/\r?\n/g, eol);
+  const gap = before && !before.endsWith('\n') ? eol : '';
+  return before + gap + add + (add.endsWith('\n') ? '' : eol);
+}
+
+// What is wrong with an edit's arguments, or null. A missing new_str used to
+// count as "", so a call the model left unfinished deleted the text it matched.
+function badEdit({ old_str: oldStr, new_str: newStr }, p) {
+  if (!oldStr) return `old_str must not be empty. To add lines at the end of ${p} use append_to_file; to replace the whole file use write_file with its complete contents`;
+  if (typeof newStr !== 'string') return 'new_str is missing. Send the replacement text, or "" if the matched text really should be deleted';
+  return null;
+}
+
 const NOT_FOUND_HINT =
   'Re-read the file with read_file and copy the snippet verbatim. If it still fails, use write_file with the complete new file contents instead of retrying edit_file.';
 
@@ -650,6 +667,40 @@ const tools = {
     },
   },
 
+  // Small models call this by name whether or not it exists. Without it they
+  // fell back to an edit_file that replaced the last line with the new one.
+  append_to_file: {
+    description:
+      'Add lines at the END of a file, leaving everything already in it untouched. Arguments: {"path": string, "content": string (only the new lines)}',
+    confirm: true,
+    kind: 'edit',
+    preview: ({ path: p, content }, root) => {
+      const full = safePath(root, p);
+      if (!content) return { path: p, error: 'content must not be empty' };
+      const exists = fs.existsSync(full);
+      if (exists && fs.statSync(full).isDirectory()) return { path: p, error: `${p} is a directory` };
+      const before = exists ? fs.readFileSync(full, 'utf8') : '';
+      return { path: p, before, after: appended(before, content), created: !exists };
+    },
+    run: ({ path: p, content }, root) => {
+      if (!p || typeof p !== 'string') return 'ERROR: path is required';
+      if (!content) return 'ERROR: content must not be empty';
+      const full = safePath(root, p);
+      const exists = fs.existsSync(full);
+      if (exists && fs.statSync(full).isDirectory()) return `ERROR: ${p} is a directory`;
+      const before = exists ? fs.readFileSync(full, 'utf8') : '';
+      // Models often send the whole file back with their lines at the end.
+      // Adding that would duplicate everything already there.
+      if (before.trim() && String(content).replace(/\r\n/g, '\n').startsWith(before.replace(/\r\n/g, '\n').trimEnd())) {
+        return `ERROR: content repeats what ${p} already contains. Send only the NEW lines; the existing ones stay where they are.`;
+      }
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, appended(before, content));
+      markAgentWrite(root, p);
+      return exists ? `OK: added to the end of ${p}` : `OK: created ${p}`;
+    },
+  },
+
   edit_file: {
     description:
       'Replace one exact, unique snippet of text in a file with new text. Use this for small/targeted changes. Set replace_all to true to replace EVERY occurrence instead (renaming a variable within a file). Arguments: {"path": string, "old_str": string, "new_str": string, "replace_all": boolean (optional)}',
@@ -659,7 +710,8 @@ const tools = {
       const full = safePath(root, p);
       if (!fs.existsSync(full)) return { path: p, error: `file not found: ${p}` };
       const before = fs.readFileSync(full, 'utf8');
-      if (!old_str) return { path: p, error: 'old_str must not be empty' };
+      const bad = badEdit({ old_str, new_str }, p);
+      if (bad) return { path: p, error: bad };
       const applied = replace_all ? applyAll(before, old_str, new_str) : applySnippet(before, old_str, new_str);
       if (!applied.ok) {
         return {
@@ -676,7 +728,8 @@ const tools = {
       const full = safePath(root, p);
       if (!fs.existsSync(full)) return `ERROR: file not found: ${p}${suggestPaths(root, p)}`;
       const content = fs.readFileSync(full, 'utf8');
-      if (!old_str) return 'ERROR: old_str must not be empty';
+      const bad = badEdit({ old_str, new_str }, p);
+      if (bad) return `ERROR: ${bad}`;
       if (old_str === new_str) return 'ERROR: old_str and new_str are identical — nothing to change';
       const applied = replace_all ? applyAll(content, old_str, new_str) : applySnippet(content, old_str, new_str);
       if (!applied.ok) {
@@ -815,12 +868,12 @@ const tools = {
   },
 
   remember: {
-    description: 'Save a short, durable note to long-term memory for future sessions (e.g. project conventions, decisions made). Arguments: {"note": string}',
+    description: 'Save a short, durable note to your own long-term memory for future sessions (e.g. project conventions, decisions made). This does not change any file the user asked about. Arguments: {"note": string}',
     confirm: false,
     run: ({ note }, root) => {
       if (!note) return 'ERROR: note is required';
       appendMemoryNote(root, note);
-      return 'OK: saved to long-term memory';
+      return 'OK: saved to your own long-term memory. No file in the workspace was changed: if the user asked for a change to a file, that is still to do.';
     },
   },
 
@@ -1038,7 +1091,8 @@ const tools = {
           const before = fs.readFileSync(full, 'utf8');
           byPath.set(e.path, { path: e.path, before, after: before });
         }
-        if (!e.old_str) return { path: e.path, error: `old_str empty for ${e.path}` };
+        const bad = badEdit(e, e.path);
+        if (bad) return { path: e.path, error: bad };
         const entry = byPath.get(e.path);
         const applied = applySnippet(entry.after, e.old_str, e.new_str);
         if (!applied.ok) {
@@ -1072,7 +1126,8 @@ const tools = {
           if (!fs.existsSync(full)) return `ERROR: file not found: ${e.path} (no files were changed)`;
           planned.set(e.path, { full, after: fs.readFileSync(full, 'utf8') });
         }
-        if (!e.old_str) return `ERROR: old_str empty for ${e.path} (no files were changed)`;
+        const bad = badEdit(e, e.path);
+        if (bad) return `ERROR: ${e.path}: ${bad} (no files were changed)`;
         const entry = planned.get(e.path);
         const applied = applySnippet(entry.after, e.old_str, e.new_str);
         if (!applied.ok) {
@@ -1273,7 +1328,7 @@ function isToolAvailable(name, root, ctx) {
 /** @type {Array<[string, string[]]>} */
 const TOOL_GROUPS = [
   ['Explore', ['read_file', 'list_dir', 'glob', 'search_code', 'find_symbol', 'find_references', 'semantic_search', 'diagnostics']],
-  ['Change files', ['edit_file', 'write_file', 'multi_edit', 'delete_file', 'rename_file']],
+  ['Change files', ['edit_file', 'append_to_file', 'write_file', 'multi_edit', 'delete_file', 'rename_file']],
   ['Run', ['run_command', 'run_background', 'read_background_output', 'stop_background_process']],
   ['Git', ['git_status', 'git_diff', 'git_commit']],
   ['Other', ['save_plan', 'remember', 'read_url', 'delegate_task', 'notify_webhook']],

@@ -12,6 +12,7 @@ const obj = (properties, required = Object.keys(properties)) => ({ type: 'object
 
 const SCHEMAS = {
   write_file: obj({ path: str('Workspace-relative path'), content: str('The complete new file contents') }),
+  append_to_file: obj({ path: str('Workspace-relative path'), content: str('Only the new lines; they go after everything already in the file') }),
   edit_file: obj({
     path: str('Workspace-relative path'),
     old_str: str('Exact text currently in the file, unique within it — copy it from read_file output'),
