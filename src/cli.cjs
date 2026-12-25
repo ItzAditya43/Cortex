@@ -26,7 +26,7 @@ const { expandMentions, workspaceFiles, stripAttachments } = require('./mentions
 const memory = require('./memory.cjs');
 const { reviewAction } = require('./approveForMe.cjs');
 const { applyProfile } = require('./profiles.cjs');
-const { shouldAutoApprove } = require('./permissions.cjs');
+const { shouldAutoApprove, commandPrefix, chainsCommands } = require('./permissions.cjs');
 const { classifyCommand } = require('./dangerousCommands.cjs');
 const { saveSnapshot, loadSnapshots, deleteSnapshot, restoreSnapshot, pruneOldSessions } = require('./checkpoints.cjs');
 const { compactHistory } = require('./compactor.cjs');
@@ -96,6 +96,7 @@ Model:
       --host <url>                server URL                            ($CORTEX_HOST)
       --api-key <key>             key for openai-compatible servers     ($CORTEX_API_KEY)
       --tool-calling <mode>       auto | native | text
+      --thinking <mode>           auto | on | off  (auto: off for local reasoning models)
       --context-budget <tokens>   conversation tokens per request (default: sized to the model)
       --max-steps <n>             model round-trips allowed per request (default 50)
 
@@ -151,6 +152,7 @@ function parseArgs(argv, { env = process.env, cwd = process.cwd() } = {}) {
     contextBudgetTokens: fileCfg.contextBudgetTokens ?? 0,
     numCtx: fileCfg.numCtx ?? 0,
     toolCalling: fileCfg.toolCalling || 'auto',
+    thinking: fileCfg.thinking || 'auto',
     autoApprove: !!fileCfg.autoApprove,
     approvalPolicy: fileCfg.approvalPolicy || 'untrusted',
     autoApproveCommands: Array.isArray(fileCfg.autoApproveCommands) ? fileCfg.autoApproveCommands : [],
@@ -200,6 +202,7 @@ function parseArgs(argv, { env = process.env, cwd = process.cwd() } = {}) {
     else if (a === '--max-steps') opts.maxSteps = parseInt(need(i++, a), 10) || opts.maxSteps;
     else if (a === '--context-budget') opts.contextBudgetTokens = parseInt(need(i++, a), 10) || 0;
     else if (a === '--tool-calling') opts.toolCalling = need(i++, a);
+    else if (a === '--thinking') opts.thinking = need(i++, a);
     else if (a === '--test-command') opts.testCommand = need(i++, a);
     else if (a === '--plan') opts.planMode = true;
     else if (a === '-c' || a === '--continue') opts.continueLast = true;
@@ -284,24 +287,7 @@ class Session {
 // ------------------------------------------------------------- one turn
 
 function chatOpts(opts) {
-  return { host: opts.host, provider: opts.provider, apiKey: opts.apiKey, model: opts.model };
-}
-
-// "npm test -- --watch" -> "npm test"; "ls -la" -> "ls". The prefix an
-// "always allow" answer trusts for the rest of the session.
-function commandPrefix(command) {
-  const words = String(command || '').trim().split(/\s+/);
-  if (!words[0]) return '';
-  const withSub = ['npm', 'pnpm', 'yarn', 'bun', 'git', 'cargo', 'go', 'docker', 'kubectl', 'make', 'npx', 'python', 'python3', 'pip', 'node', 'deno', 'dotnet', 'gradle', 'mvn'];
-  if (withSub.includes(words[0]) && words[1] && !words[1].startsWith('-')) {
-    return words[1] === 'run' && words[2] ? words.slice(0, 3).join(' ') : words.slice(0, 2).join(' ');
-  }
-  return words[0];
-}
-
-// A prefix match must not let "npm test && rm -rf ~" ride in on "npm test".
-function chainsCommands(command) {
-  return /[;&|`\n]|\$\(/.test(String(command || ''));
+  return { host: opts.host, provider: opts.provider, apiKey: opts.apiKey, model: opts.model, thinking: opts.thinking };
 }
 
 /**
@@ -376,6 +362,7 @@ async function runMessage(session, text, { ask, signal, interactive = false } = 
       contextBudgetTokens: opts.contextBudgetTokens,
       numCtx: opts.numCtx,
       toolCalling: opts.toolCalling,
+      thinking: opts.thinking,
       memoryNotes: memory.loadMemoryNotes(root),
       planMode: session.planMode,
       signal,
@@ -405,8 +392,9 @@ async function runMessage(session, text, { ask, signal, interactive = false } = 
           spin('Sub-agent working');
         },
       },
-      onContext: ({ budgetTokens }) => {
+      onContext: ({ budgetTokens, parts }) => {
         session.usage.budget = budgetTokens;
+        if (parts) session.usage.parts = parts;
       },
       onCompact: ({ summarized }) => {
         for (const t of session.turns) t.compacted = true;
@@ -634,6 +622,7 @@ const BUILTINS = [
   ['approvals', 'show or set when Cortex asks: /approvals [untrusted|on-request|never]'],
   ['undo', "revert the file changes of the last turn and drop it from the conversation"],
   ['diff', 'show uncommitted changes (git diff)'],
+  ['context', 'what is using up the context'],
   ['status', 'model, context use, session and permission settings'],
   ['resume', 'continue an earlier conversation from this directory'],
   ['init', 'scan the project and write .cortexrules with its conventions'],
@@ -841,6 +830,22 @@ async function handleSlash(session, line, { ask }) {
       } catch (err) {
         say(c.red(`  /init failed: ${err.message}\n`));
       }
+      return { handled: true };
+    }
+    case 'context': {
+      const parts = session.usage.parts;
+      if (!parts) {
+        say(c.gray('  Nothing sent yet. Ask something first.\n'));
+        return { handled: true };
+      }
+      const names = { instructions: 'instructions', tools: 'tools', rules: 'project instructions', memory: 'memory', conversation: 'conversation', files: 'files and command output' };
+      const total = Object.values(parts).reduce((a, b) => a + b, 0);
+      const ratio = total && session.usage.lastPromptTokens ? session.usage.lastPromptTokens / total : 1; // estimates, corrected by the real count
+      for (const [k, label] of Object.entries(names)) {
+        const n = Math.round((parts[k] || 0) * ratio);
+        say(`  ${label.padEnd(26)}${ui.fmtTokens(n).padStart(6)}  ${c.cyan('▇'.repeat(Math.round((n / (session.usage.budget || total)) * 40)))}`);
+      }
+      say(`  ${c.gray(`${ui.fmtTokens(Math.round(total * ratio))} of ${ui.fmtTokens(session.usage.budget)} tokens. /compact summarizes the conversation.`)}\n`);
       return { handled: true };
     }
     case 'memory': {

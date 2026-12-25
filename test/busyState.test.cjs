@@ -91,15 +91,16 @@ test('a crash during turn setup does not strand the busy flag', async () => {
   );
 });
 
-test('a second message while busy is refused with an explanation, not dropped', async () => {
+test('a second message while busy is queued, and Stop hands it back instead of sending it', async () => {
   const { provider, posted } = makeProvider();
   provider.busy = true;
 
   await provider.onSend('hello?');
+  assert.deepStrictEqual(posted.filter((m) => m.type === 'queue').pop().items, ['hello?'], 'the message must not vanish silently');
 
-  const err = posted.find((m) => m.type === 'error');
-  assert.ok(err, 'the message must not vanish silently');
-  assert.match(err.text, /Press Stop/, 'the user needs to be told how to recover');
+  provider.cancelTurn();
+  assert.strictEqual(provider.queue.length, 0);
+  assert.strictEqual(posted.find((m) => m.type === 'insertText').text, 'hello?');
 });
 
 test('Stop recovers the UI even when there is nothing to abort', async () => {

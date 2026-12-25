@@ -2,7 +2,7 @@
   "name": "cortex",
   "displayName": "Cortex Coding Agent",
   "description": "An autonomous coding agent for VS Code and the terminal. Reads, edits and runs your code with local Ollama models or any OpenAI-compatible API — private by default, no account needed.",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "publisher": "ItzAditya43",
   "license": "MIT",
   "type": "module",
@@ -66,7 +66,7 @@
         {
           "type": "webview",
           "id": "cortex.chatView",
-          "name": "Chat"
+          "name": "Cortex"
         }
       ]
     },
@@ -159,6 +159,43 @@
         "command": "cortex.probeModel",
         "title": "Probe Model Capabilities",
         "category": "Cortex"
+      },
+      {
+        "command": "cortex.showHistory",
+        "title": "History",
+        "category": "Cortex",
+        "icon": "$(history)"
+      },
+      {
+        "command": "cortex.showSettings",
+        "title": "Settings",
+        "category": "Cortex",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "cortex.showMemory",
+        "title": "Show Memory",
+        "category": "Cortex"
+      },
+      {
+        "command": "cortex.showContext",
+        "title": "Show Context Usage",
+        "category": "Cortex"
+      },
+      {
+        "command": "cortex.dictate",
+        "title": "Dictate a Message (start/stop)",
+        "category": "Cortex"
+      },
+      {
+        "command": "cortex.voiceConversation",
+        "title": "Voice Conversation (start/stop)",
+        "category": "Cortex"
+      },
+      {
+        "command": "cortex.exportChat",
+        "title": "Export Conversation",
+        "category": "Cortex"
       }
     ],
     "menus": {
@@ -169,9 +206,14 @@
           "group": "navigation@1"
         },
         {
-          "command": "cortex.selectModel",
+          "command": "cortex.showHistory",
           "when": "view == cortex.chatView",
           "group": "navigation@2"
+        },
+        {
+          "command": "cortex.showSettings",
+          "when": "view == cortex.chatView",
+          "group": "navigation@3"
         }
       ],
       "editor/context": [
@@ -211,6 +253,11 @@
         "key": "ctrl+alt+k",
         "mac": "cmd+alt+k",
         "when": "editorHasSelection"
+      },
+      {
+        "command": "cortex.dictate",
+        "key": "ctrl+alt+v",
+        "mac": "cmd+alt+v"
       }
     ],
     "configuration": {
@@ -240,6 +287,21 @@
             "Always use the TOOL_CALL text protocol (works with any model)"
           ],
           "description": "How tools are offered to the model. Native tool calling (the provider's function-calling API) is more reliable on models trained for it and keeps the prompt shorter; the text protocol works with every model. \"auto\" picks native for tool-capable Ollama models of 7B+ and for openai-compatible servers, falling back to text if the server rejects it."
+        },
+        "cortex.thinking": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "on",
+            "off"
+          ],
+          "default": "auto",
+          "enumDescriptions": [
+            "Off for local models, the model's own default for hosted ones",
+            "Always think before each step",
+            "Never think"
+          ],
+          "description": "Whether reasoning models (qwen3.5, deepseek-r1, gemma4, ...) think before each step. Thinking helps hosted models; on a laptop it can add minutes of waiting to every step, so \"auto\" turns it off for local models. Ollama only."
         },
         "cortex.autoApprove": {
           "type": "boolean",
@@ -423,12 +485,67 @@
         "cortex.useTerminal": {
           "type": "boolean",
           "default": true,
-          "description": "Run shell commands in VS Code's visible integrated terminal (so you can watch them) instead of a hidden child process. Requires shell integration; falls back automatically when unavailable, and is bypassed for sandboxed commands."
+          "description": "Mirror the commands Cortex runs into a read-only \"Cortex\" terminal so you can watch them. Commands always run as their own process in the workspace folder; this only controls the mirror."
         },
         "cortex.animateEdits": {
           "type": "boolean",
           "default": true,
           "description": "Play each file edit as a top-down sweep in the diff view, slowing through changed lines, so you can watch the change land instead of it appearing all at once. Purely visual — the animation runs over virtual documents and never touches the file on disk."
+        },
+        "cortex.notifications": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a desktop notification when Cortex finishes or needs approval while the VS Code window is in the background."
+        },
+        "cortex.voice.engine": {
+          "type": "string",
+          "enum": [
+            "local",
+            "api"
+          ],
+          "default": "local",
+          "enumDescriptions": [
+            "Recognise speech on this computer; audio never leaves it",
+            "Send recordings to the configured openai-compatible provider's /v1/audio/transcriptions"
+          ],
+          "description": "Where speech is turned into text.",
+          "scope": "application"
+        },
+        "cortex.voice.model": {
+          "type": "string",
+          "default": "auto",
+          "description": "Whisper model for local speech recognition. \"auto\" uses one you already have, otherwise base.en (145 MB). Names ending in .en are English only; use \"small\" or \"base\" for other languages.",
+          "scope": "application"
+        },
+        "cortex.voice.apiModel": {
+          "type": "string",
+          "default": "whisper-1",
+          "description": "Transcription model when cortex.voice.engine is \"api\" (e.g. whisper-1 on OpenAI, whisper-large-v3-turbo on Groq).",
+          "scope": "application"
+        },
+        "cortex.voice.language": {
+          "type": "string",
+          "default": "",
+          "description": "Language you speak, as a two-letter code (en, hi, es). Empty detects it, with a multilingual model.",
+          "scope": "application"
+        },
+        "cortex.voice.device": {
+          "type": "string",
+          "default": "",
+          "description": "Microphone to record from. Empty uses the system default.",
+          "scope": "application"
+        },
+        "cortex.voice.replyVoice": {
+          "type": "string",
+          "default": "en_US-lessac-medium",
+          "description": "Piper voice that reads answers aloud in a voice conversation.",
+          "scope": "application"
+        },
+        "cortex.voice.autoSend": {
+          "type": "boolean",
+          "default": false,
+          "description": "Send dictated messages straight away instead of putting them in the message box first.",
+          "scope": "application"
         }
       }
     },

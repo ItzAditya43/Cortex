@@ -178,4 +178,71 @@ exports.tests = {
       server.close();
     }
   },
+
+  'commands run in the workspace folder with real output, in the real host': async () => {
+    await getExtension();
+    const { tools } = require(path.resolve(__dirname, '../../../src/tools.cjs'));
+    const root = vscode.workspace.workspaceFolders[0].uri.fsPath;
+    fs.mkdirSync(path.join(root, 'sub'), { recursive: true });
+    const run = (command) => tools.run_command.run({ command }, root, { useTerminal: true });
+    await run('cd sub && pwd');
+    assert.strictEqual((await run('pwd')).trim(), fs.realpathSync(root), 'a cd in one command must not leak into the next');
+    assert.strictEqual((await run('node -e "console.log(6*7)"')).trim(), '42', 'the output, not the echoed command');
+    assert.ok(vscode.window.terminals.some((t) => t.name === 'Cortex'), 'and it is mirrored to a terminal');
+    vscode.window.terminals.forEach((t) => t.dispose());
+  },
+
+  'the permission selector changes what is asked, in the real host': async () => {
+    const ext = await getExtension();
+    const provider = ext.exports._chatProvider;
+    assert.strictEqual(provider.permissionMode, 'ask');
+    for (const mode of ['edits', 'plan', 'auto', 'ask']) {
+      await provider.setPermissionMode(mode);
+      assert.strictEqual(provider.permissionMode, mode);
+    }
+  },
+
+  'a voice conversation listens, answers aloud and ends on silence, in the real host': async () => {
+    const ext = await getExtension();
+    const provider = ext.exports._chatProvider;
+    const real = { voice: provider.voice, onSend: provider.onSend, ready: provider.voiceReady };
+    const heard = ['what does config.js do', ''];
+    const said = [];
+    const sent = [];
+    provider.voiceReady = async () => true;
+    provider.voice = { rec: null, listen: async () => heard.shift(), speak: async (t) => said.push(t), cancel() {}, stop() {}, stopSpeaking() {}, dispose() {} };
+    provider.onSend = async (t) => {
+      sent.push(t);
+      provider.lastReply = 'It sets the port.';
+    };
+    try {
+      await provider.talk();
+      assert.deepStrictEqual(sent, ['what does config.js do']);
+      assert.deepStrictEqual(said, ['It sets the port.']);
+      assert.strictEqual(provider.talking, false);
+    } finally {
+      Object.assign(provider, { voice: real.voice, onSend: real.onSend, voiceReady: real.ready });
+    }
+  },
+
+  'context use and memory are reported to the panel, in the real host': async () => {
+    const ext = await getExtension();
+    const provider = ext.exports._chatProvider;
+    const posted = [];
+    const post = provider.post;
+    provider.post = (m) => posted.push(m);
+    try {
+      await provider.onSend('# Deploys go through CI');
+      const mem = posted.filter((m) => m.type === 'memory').pop();
+      assert.ok(mem.notes.some((n) => n.text === 'Deploys go through CI'));
+      await provider.postContext();
+      const ctx = posted.filter((m) => m.type === 'context').pop();
+      assert.ok(ctx.budget > 0 && ctx.parts.instructions > 0 && ctx.parts.memory > 0);
+      const at = mem.notes.findIndex((n) => n.text === 'Deploys go through CI');
+      await provider.handleMessage({ type: 'removeMemory', index: at, text: 'Deploys go through CI' });
+      assert.ok(!posted.filter((m) => m.type === 'memory').pop().notes.some((n) => n.text === 'Deploys go through CI'));
+    } finally {
+      provider.post = post;
+    }
+  },
 };

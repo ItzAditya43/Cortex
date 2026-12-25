@@ -49,18 +49,22 @@ async function embed({ host, model = EMBED_MODEL_DEFAULT, text }) {
   return data.embedding;
 }
 
-// Called after a note is appended to MEMORY.md — embeds it and appends to
-// the parallel embeddings store. Never throws; logs are the caller's job.
-async function indexNote(root, host, note) {
-  try {
-    const vector = await embed({ host, text: note });
-    const entries = loadEmbeddings(root);
-    entries.push({ note, vector });
-    saveEmbeddings(root, entries);
-  } catch {
-    // Embedding model unavailable — the note still lives in MEMORY.md as
-    // plain text and will just be included verbatim as a fallback.
+// Brings the store in line with MEMORY.md: embeds what is new, forgets what
+// was deleted. Done on use rather than on every save, because each embedding
+// loads a second model, which on a small GPU pushes the chat model out.
+async function syncIndex(root, host, notes) {
+  const have = new Map(loadEmbeddings(root).map((e) => [e.note, e]));
+  let changed = have.size !== notes.length;
+  const entries = [];
+  for (const note of notes) {
+    if (!have.has(note)) {
+      have.set(note, { note, vector: await embed({ host, text: note }) });
+      changed = true;
+    }
+    entries.push(have.get(note));
   }
+  if (changed) saveEmbeddings(root, entries);
+  return entries;
 }
 
 function cosineSim(a, b) {
@@ -79,20 +83,20 @@ function cosineSim(a, b) {
 // Returns the top-K most relevant notes for the given query, or null if
 // semantic retrieval isn't available (no index yet / embedding failed) —
 // callers should fall back to the full flat MEMORY.md text in that case.
-async function retrieveRelevantNotes(root, host, query, topK = 8) {
-  const entries = loadEmbeddings(root);
-  if (entries.length === 0) return null;
-  let queryVector;
+async function retrieveRelevantNotes(root, host, query, topK, notes) {
   try {
-    queryVector = await embed({ host, text: query });
+    const entries = await syncIndex(root, host, notes);
+    if (!entries.length) return null;
+    const queryVector = await embed({ host, text: query });
+    return entries
+      .map((e) => ({ note: e.note, score: cosineSim(queryVector, e.vector) }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, topK)
+      .map((s) => `- ${s.note}`)
+      .join('\n');
   } catch {
     return null;
   }
-  const scored = entries
-    .map((e) => ({ note: e.note, score: cosineSim(queryVector, e.vector) }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, topK);
-  return scored.map((s) => s.note).join('\n');
 }
 
-module.exports = { indexNote, retrieveRelevantNotes, loadEmbeddings };
+module.exports = { retrieveRelevantNotes, loadEmbeddings };

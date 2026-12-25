@@ -169,8 +169,18 @@
    * @param {string} buf
    * @returns {{text: string, toolPending: boolean, toolName: string|null}}
    */
+  // Reasoning written inline and tool-call delimiters from a model's own chat
+  // template are not part of the answer.
+  function stripLeaks(text) {
+    return String(text || '')
+      .replace(/<(think|thinking)>[\s\S]*?(?:<\/\1>|$)/gi, '')
+      .replace(/\]<\]\w+\[>\[/g, '')
+      .replace(/<\|?\/?tool_calls?\|?>/g, '')
+      .replace(/<\/?(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?)?|o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?)?$/i, '');
+  }
+
   function splitStreamingReply(buf) {
-    const s = String(buf || '');
+    const s = stripLeaks(buf);
     // A model offered native tools sometimes writes the call as a JSON
     // object instead; the host recovers it, and it should not flash by.
     const json = s.match(/^\s*(?:```(?:json)?\s*)?[[{]\s*(?:\{\s*)?"name"\s*:\s*"?([\w.\-]*)/);
@@ -228,6 +238,20 @@
     return json === '{}' ? '' : clip(json, 90);
   }
 
+  /**
+   * run_command's result text is written for the model ("EXIT CODE: 1",
+   * "STDOUT:", ...). This is the same thing for a person.
+   * @returns {{exit: number|null, text: string}}
+   */
+  function commandResult(result) {
+    let t = String(result || '').replace(/^\[sandboxed\]\n/, '');
+    const m = t.match(/^EXIT CODE: (\d+)\n/);
+    if (m) t = t.slice(m[0].length);
+    t = t.replace(/^STDOUT:\n/, '').replace(/\n?STDERR:\n/, '\n');
+    t = t.replace(/^\(command (?:produced no output|succeeded and printed nothing[^)]*)\)$/, '').trim();
+    return { exit: m ? Number(m[1]) : null, text: t };
+  }
+
   // ---------- diffs ----------
   /**
    * @param {{files: Array<{path: string, hunks: Array<{oldStart: number, newStart: number, lines: Array<{t: string, s: string}>}>, truncated?: boolean, created?: boolean}>,
@@ -245,10 +269,15 @@
         continue;
       }
       f.hunks.forEach((h, idx) => {
-        if (idx > 0 || h.oldStart > 1) html += `<div class="diff-gap">⋯ line ${h.newStart}</div>`;
+        if (idx > 0) html += '<div class="diff-gap">⋯</div>';
+        let oldNo = h.oldStart;
+        let newNo = h.newStart;
         for (const l of h.lines) {
           const cls = l.t === '+' ? 'diff-add' : l.t === '-' ? 'diff-del' : 'diff-ctx';
-          html += `<div class="diff-line ${cls}"><span class="diff-sign">${l.t === ' ' ? '' : l.t}</span>${escapeHtml(l.s) || ' '}</div>`;
+          const no = l.t === '-' ? oldNo : newNo;
+          if (l.t !== '+') oldNo++;
+          if (l.t !== '-') newNo++;
+          html += `<div data-n="${no}" class="diff-line ${cls}"><span class="diff-sign">${l.t === ' ' ? '' : l.t}</span>${escapeHtml(l.s) || ' '}</div>`;
         }
       });
       if (f.truncated) html += '<div class="diff-note">… diff truncated — open the diff editor for the rest</div>';
@@ -358,6 +387,8 @@
   }
 
   root.CortexRender = {
+    commandResult,
+    stripLeaks,
     highlightCode,
     rankFiles,
     mentionAt,

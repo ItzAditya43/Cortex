@@ -48,11 +48,9 @@ with no API keys or per-token bills — or on any OpenAI-compatible API
 (OpenAI, OpenRouter, Groq, LM Studio, vLLM, llama.cpp). Your code never
 leaves your machine unless you point it at a hosted model.
 
-| | | |
-|---|---|---|
-| ![The chat panel reviewing an edit before it is applied](media/screenshot-chat.png) | ![The settings drawer](media/screenshot-settings.png) | ![The panel in a light theme](media/screenshot-light.png) |
+![Approving an edit, a finished turn, and a command running](media/screenshot.png)
 
-*The VS Code panel, rendered from the extension's own code with sample data: an edit awaiting approval, the settings drawer, and a light theme.*
+*The panel, rendered from the extension's own code with sample data, in three themes.*
 
 ## Install
 
@@ -246,6 +244,24 @@ works as a CI gate.
 - **Zero required dependencies** — neither the extension nor the CLI has any
   runtime npm dependency; they talk to the model server's HTTP API directly.
 
+## Voice
+
+Click the microphone, hold Space in an empty message box, or press
+Ctrl+Alt+V. For a hands-free conversation, choose **Voice conversation** from
+the + menu or type `/voice`; say "stop listening" or press Esc to end it.
+
+Speech is recognised on your computer. The first time, Cortex asks before
+installing [faster-whisper](https://github.com/SYSTRAN/faster-whisper) and
+[Piper](https://github.com/OHF-Voice/piper1-gpl) into `~/.cortex/voice`
+(about 0.6 GB; needs Python 3.9+). Recording uses `parecord`, `arecord`,
+`ffmpeg` or SoX, whichever you have. `.en` models are English only: for other
+languages set `cortex.voice.model` to `small` and, optionally,
+`cortex.voice.language`. To use your API provider's transcription instead,
+set `cortex.voice.engine` to `api`; recordings are then sent to it.
+
+Tested on Linux. macOS and Windows recording (through `ffmpeg`) is written but
+has not been tried.
+
 ## Architecture
 
 Cortex is deliberately split into a **vscode-free core** and a **thin VS Code
@@ -372,6 +388,12 @@ instruct-tuned model works — quality of tool use scales with how good the
 model is at instruction-following and code. Force either with
 `cortex.toolCalling`.
 
+**On a laptop, pick a model that fits your GPU.** One that only partly fits
+runs several times slower; Cortex tells you after the first reply when that
+happens and names an installed model that would fit. Reasoning models think
+before every step, so `cortex.thinking` turns that off for local models by
+default.
+
 How capable the agent feels is mostly the model. A frontier hosted model
 through the openai-compatible provider handles long multi-file work; a 3B
 local model handles single-file edits and questions.
@@ -395,7 +417,7 @@ Then in VS Code: **Extensions view → `...` menu → Install from VSIX...** and
 pick the generated file. Or from the terminal:
 
 ```bash
-code --install-extension cortex-0.2.0.vsix
+code --install-extension cortex-0.4.0.vsix
 ```
 
 To use the CLI from a checkout: `npm link` (or `npm install -g .`), then
@@ -435,9 +457,9 @@ own at https://marketplace.visualstudio.com/manage.
   but not the original diffs.
 - Revert covers file changes made through Cortex's tools (edits, writes,
   creates, deletes, renames) — not side effects of shell commands.
-- `run_command` uses the integrated terminal when shell integration is
-  available, otherwise a background process; either way it's capped at
-  120s — use `run_background` for servers and watchers.
+- Commands run in `bash` with no input attached, so one that stops to ask a
+  question fails instead of waiting; they are killed after 120s unless the
+  model asks for longer (`run_background` is for servers and watchers).
 - Long sessions on small context windows are summarized as they fill up;
   a summary keeps the thread but not every detail, so on a small local model
   a fresh chat is still the better choice for an unrelated task.

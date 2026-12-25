@@ -27,27 +27,6 @@ function activate(context) {
 
   const initialCfg = vscode.workspace.getConfiguration('cortex');
   startMcpServers(initialCfg.get('mcpServers') || [], (m) => logger.log(m));
-
-  // First-run/every-launch connectivity check: fail fast and helpfully
-  // rather than letting the user type a message into what looks like a
-  // working chat panel, only to hit a confusing "could not reach" error
-  // after they've already invested effort composing the request.
-  if ((initialCfg.get('provider') || 'ollama') === 'ollama') {
-    const host = initialCfg.get('host');
-    listModels({ host, provider: 'ollama' })
-      .then((models) => {
-        if (models.length === 0) {
-          vscode.window
-            .showWarningMessage(`Cortex: connected to Ollama at ${host}, but no models are pulled yet.`, 'Select Model')
-            .then((choice) => choice && vscode.commands.executeCommand('cortex.selectModel'));
-        }
-      })
-      .catch(() => {
-        vscode.window
-          .showWarningMessage(`Cortex: could not reach Ollama at ${host}. Is "ollama serve" running?`, 'Open Settings')
-          .then((choice) => choice && vscode.commands.executeCommand('workbench.action.openSettings', 'cortex.host'));
-      });
-  }
   startScheduler({
     getSchedules: () => vscode.workspace.getConfiguration('cortex').get('schedules') || [],
     getRunConfig: () => {
@@ -111,7 +90,10 @@ function activate(context) {
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('cortex.model')) refreshStatusBar();
-      if (e.affectsConfiguration('cortex')) provider.postConfig();
+      if (e.affectsConfiguration('cortex')) {
+        provider.postConfig();
+        provider.postContext();
+      }
       if (e.affectsConfiguration('cortex.mcpServers')) {
         const c = vscode.workspace.getConfiguration('cortex');
         startMcpServers(c.get('mcpServers') || [], (m) => logger.log(m));
@@ -124,6 +106,20 @@ function activate(context) {
       provider.newChat();
       vscode.commands.executeCommand('workbench.view.extension.cortex');
     })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('cortex.showHistory', () => provider.openTab('history')),
+    vscode.commands.registerCommand('cortex.showSettings', () => provider.openTab('settings')),
+    vscode.commands.registerCommand('cortex.showMemory', () => provider.openTab('memory')),
+    vscode.commands.registerCommand('cortex.showContext', async () => {
+      await vscode.commands.executeCommand('cortex.chatView.focus');
+      provider.post({ type: 'openContext' });
+    }),
+    vscode.commands.registerCommand('cortex.dictate', () => provider.dictate()),
+    vscode.commands.registerCommand('cortex.voiceConversation', () => provider.talk()),
+    vscode.commands.registerCommand('cortex.exportChat', () => provider.exportChat()),
+    { dispose: () => provider.voice.dispose() }
   );
 
   context.subscriptions.push(

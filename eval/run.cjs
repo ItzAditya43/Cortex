@@ -92,6 +92,7 @@ async function runTask(task, model, opts) {
         temperature: opts.temperature,
         maxSteps: opts.maxSteps,
         toolCalling: opts.toolCalling,
+        thinking: 'auto',
         memoryNotes: '',
         planMode: false,
         // Grading is about capability, not the approval UX, so everything is

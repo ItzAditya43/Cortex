@@ -126,6 +126,28 @@ function buildContextMessages(systemPrompt, history, budgetTokens = DEFAULT_BUDG
   return messages;
 }
 
+/**
+ * What a request is made of, in estimated tokens — so "72% full" comes with
+ * a reason and something to do about it.
+ * @param {{system: string, memoryNotes?: string, rules?: string, tasks?: string, toolsText?: string, toolsInSystem?: boolean,
+ *          messages: Array<{role: string, content: string}>}} o  messages without the system one
+ */
+function contextBreakdown({ system, memoryNotes = '', rules = '', tasks = '', toolsText = '', toolsInSystem = false, messages }) {
+  const { ATTACH_MARKER } = require('./mentions.cjs');
+  const parts = { instructions: 0, tools: estimateTokens(toolsText), rules: estimateTokens(rules), memory: estimateTokens(memoryNotes) + estimateTokens(tasks), conversation: 0, files: 0 };
+  parts.instructions = Math.max(0, estimateTokens(system) - parts.rules - parts.memory - (toolsInSystem ? parts.tools : 0));
+  for (const m of messages) {
+    const c = String(m.content || '');
+    if (m.role === 'user' && c.startsWith('TOOL_RESULT')) parts.files += estimateTokens(c);
+    else {
+      const cut = m.role === 'user' ? c.indexOf(ATTACH_MARKER) : -1;
+      parts.conversation += estimateTokens(cut < 0 ? c : c.slice(0, cut));
+      if (cut >= 0) parts.files += estimateTokens(c.slice(cut));
+    }
+  }
+  return parts;
+}
+
 /** Rough size of a whole history, in tokens. */
 function historyTokens(history) {
   let n = 0;
@@ -133,4 +155,4 @@ function historyTokens(history) {
   return n;
 }
 
-module.exports = { estimateTokens, historyTokens, buildContextMessages, resolveContextBudget, DEFAULT_BUDGET_TOKENS };
+module.exports = { contextBreakdown, estimateTokens, historyTokens, buildContextMessages, resolveContextBudget, DEFAULT_BUDGET_TOKENS };

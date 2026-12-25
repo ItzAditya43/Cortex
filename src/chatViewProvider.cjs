@@ -2,19 +2,26 @@
 
 const vscode = require('vscode');
 const crypto = require('crypto');
-const { runTurn, parseToolCalls } = require('./agentLoop.cjs');
+const { runTurn, parseToolCalls, resolveToolMode } = require('./agentLoop.cjs');
 const { tools } = require('./tools.cjs');
 const {
   loadHistory,
   saveHistory,
   loadMemoryNotes,
+  appendMemoryNote,
+  parseNotes,
+  removeNote,
+  MEMORY_PATH,
   setMemoryNotes,
   touchSession,
   listSessions,
   deleteSession,
 } = require('./memory.cjs');
 const { listModels } = require('./provider.cjs');
-const { shouldAutoApprove } = require('./permissions.cjs');
+const { shouldAutoApprove, commandPrefix, chainsCommands } = require('./permissions.cjs');
+const { classifyCommand } = require('./dangerousCommands.cjs');
+const { loadedModel, isCloudName } = require('./ollamaClient.cjs');
+const terminal = require('./terminal.cjs');
 const { retrieveRelevantNotes } = require('./semanticMemory.cjs');
 const { reviewAction } = require('./approveForMe.cjs');
 const { applyProfile } = require('./profiles.cjs');
@@ -29,7 +36,12 @@ const { buildDiffView } = require('./lineDiff.cjs');
 const { workspaceFiles, expandMentions, stripAttachments } = require('./mentions.cjs');
 const { splitResults } = require('./nativeTools.cjs');
 const { compactHistory: summarizeHistory } = require('./compactor.cjs');
-const { resolveContextBudget } = require('./contextManager.cjs');
+const { resolveContextBudget, contextBreakdown, buildContextMessages } = require('./contextManager.cjs');
+const { buildSystemPrompt, loadProjectRules, listRuleFiles } = require('./systemPrompt.cjs');
+const { apiToolsFor, toolListForPrompt } = require('./tools.cjs');
+const { loadTasks } = require('./taskList.cjs');
+const { Voice, vocabulary } = require('./voice.cjs');
+const { notify } = require('./notify.cjs');
 const { listCustomCommands, expandCustomCommand } = require('./slashCommands.cjs');
 
 const MUTATING_TOOLS = Object.entries(tools)
@@ -115,12 +127,17 @@ const PANEL_SETTINGS = {
   approvalPolicy: oneOf('untrusted', 'on-request', 'never'),
   sandboxMode: oneOf('read-only', 'workspace-write', 'danger-full-access'),
   toolCalling: oneOf('auto', 'native', 'text'),
+  thinking: oneOf('auto', 'on', 'off'),
   maxSteps: (v) => Number.isInteger(v) && v >= 1 && v <= 500,
   temperature: (v) => typeof v === 'number' && v >= 0 && v <= 2,
   testCommand: (v) => typeof v === 'string' && v.length < 500,
   approveForMe: (v) => typeof v === 'boolean',
   useTerminal: (v) => typeof v === 'boolean',
   animateEdits: (v) => typeof v === 'boolean',
+  notifications: (v) => typeof v === 'boolean',
+  'voice.autoSend': (v) => typeof v === 'boolean',
+  'voice.engine': oneOf('local', 'api'),
+  'voice.model': oneOf('auto', 'tiny.en', 'base.en', 'small.en', 'medium.en', 'base', 'small', 'medium'),
 };
 // Commands the panel's buttons may run.
 const PANEL_COMMANDS = [
@@ -150,6 +167,29 @@ class ChatViewProvider {
     this.mode = 'act'; // 'act' | 'plan'
     this.abortController = null;
     this.pendingApprovals = new Map(); // id -> resolve fn
+    this.queue = []; // messages sent while a turn was running
+    this.models = []; // last model list from the server
+    this.sessionAllow = { tools: new Set(), commands: [] }; // "don't ask again" answers, for this conversation
+    this.perfHinted = new Set();
+    this.stats = { in: 0, out: 0, requests: 0, generateMs: 0, timedOut: 0 }; // this conversation's totals
+    this.talking = false; // hands-free voice conversation in progress
+    this.lastReply = null;
+    this.voice = new Voice({
+      settings: () => {
+        const c = vscode.workspace.getConfiguration('cortex');
+        const cfg = this.cfg();
+        return {
+          engine: c.get('voice.engine') || 'local',
+          model: c.get('voice.model') || 'auto',
+          language: c.get('voice.language') || '',
+          device: c.get('voice.device') || '',
+          voice: c.get('voice.replyVoice') || '',
+          api: { host: cfg.host, apiKey: cfg.apiKey, model: c.get('voice.apiModel') || 'whisper-1' },
+        };
+      },
+      onLevel: (level) => this.post({ type: 'voiceLevel', level }),
+      log: (m) => logger.log(m),
+    });
     this.revertable = new Map(); // callId -> {path, before}
     this.diffShownFor = new Set(); // callIds whose diff was already rendered at approval time
   }
@@ -178,6 +218,7 @@ class ChatViewProvider {
       contextBudgetTokens: c.get('contextBudgetTokens'),
       numCtx: c.get('numCtx') || 0,
       toolCalling: c.get('toolCalling') || 'auto',
+      thinking: c.get('thinking') || 'auto',
       webhookUrl: c.get('webhookUrl') || '',
       sandboxMode: c.get('sandboxMode') || (c.get('sandboxCommands') ? 'workspace-write' : 'danger-full-access'),
       sandboxAllowNetwork: !!c.get('sandboxAllowNetwork'),
@@ -213,7 +254,12 @@ class ChatViewProvider {
 
     webviewView.webview.onDidReceiveMessage((msg) => this.handleMessage(msg));
 
+    webviewView.onDidChangeVisibility?.(() => {
+      if (webviewView.visible) webviewView.badge = undefined;
+    });
+
     webviewView.onDidDispose(() => {
+      this.endTalk(); // never keep listening for a panel that is gone
       this.view = null;
     });
   }
@@ -239,55 +285,41 @@ class ChatViewProvider {
 </head>
 <body>
 <div id="app">
-  <header id="header">
-    <div id="brand" title="Cortex"><span class="brand-name">Cortex</span><span id="lamp" class="lamp" title="Idle"></span></div>
-    <button id="model-badge" title="Switch model"><span class="model-name">${escapeHtml(cfg.model)}</span></button>
-    <span class="spacer"></span>
-    <span id="context-meter" class="hidden" title="Context used"><span class="key">ctx</span><span class="meter-bars"><i></i><i></i><i></i><i></i><i></i></span><span class="meter-label"></span></span>
-    <div class="header-actions">
-      <button class="icon-btn" id="new-chat-btn" title="New chat" aria-label="New chat" data-icon="plus"></button>
-      <button class="icon-btn" id="history-btn" title="History" aria-label="History" data-icon="history"></button>
-      <button class="icon-btn" id="settings-btn" title="Settings and tools" aria-label="Settings" data-icon="sliders"></button>
-    </div>
-  </header>
-  <div id="strip">
-    <button class="seg" id="mode-pill" title="Act: make changes. Plan: investigate and propose only."><span class="key">mode</span><span class="pill-label">act</span></button>
-    <button class="seg" id="approve-pill" title="When Cortex asks before changing things"><span class="key">approve</span><span class="pill-label">ask</span></button>
-    <button class="seg" id="sandbox-seg" title="How much a command is allowed to touch"><span class="key">sandbox</span><span class="pill-label">full</span></button>
-  </div>
-
-  <div id="banner" class="hidden"></div>
-
   <main id="messages" aria-live="polite"></main>
-  <button id="jump-bottom" class="hidden" title="Jump to latest" aria-label="Jump to latest">latest &#8595;</button>
 
-  <footer id="composer-wrap">
+  <footer id="dock">
+    <button id="jump-bottom" class="hidden" title="Jump to latest" aria-label="Jump to latest" data-icon="arrow-down"></button>
+    <div id="banner" class="hidden"></div>
+    <div id="todo" class="hidden"></div>
+    <div id="queue" class="hidden"></div>
+    <div id="approval" class="hidden" role="alertdialog" aria-label="Approval needed"></div>
     <div id="composer">
       <input type="file" id="image-input" accept="image/*" class="hidden">
       <div id="context-row"></div>
-      <div id="prompt-line"><span class="prompt-mark" aria-hidden="true">&#9656;</span><textarea id="input" placeholder="describe a change" rows="1"></textarea></div>
+      <div id="voice" class="hidden" role="status"></div>
+      <textarea id="input" rows="1" aria-label="Message Cortex"></textarea>
       <div id="composer-row">
-        <button class="tool-btn" id="attach-btn" title="Attach an image (needs a vision model)" aria-label="Attach image">img</button>
-        <button class="tool-btn" id="mention-btn" title="Mention a file" aria-label="Mention a file">@file</button>
-        <button class="tool-btn" id="slash-btn" title="Commands" aria-label="Commands">/cmd</button>
+        <button class="icon-btn" id="add-btn" title="Add context" aria-label="Add context" data-icon="plus"></button>
+        <button class="select-btn" id="mode-btn" title="What Cortex may do without asking (Shift+Tab)"><span class="mode-icon"></span><span class="label"></span><span data-icon="chevron"></span></button>
         <span class="spacer"></span>
-        <button id="stop-btn" class="hidden" title="Stop (Esc)">Stop</button>
-        <button id="send-btn" title="Send (Enter)">Send</button>
+        <button class="select-btn" id="model-badge" title="Switch model"><span class="model-name label">${escapeHtml(cfg.model)}</span><span data-icon="chevron"></span></button>
+        <button id="context-meter" title="Context usage" aria-label="Context usage"><svg viewBox="0 0 20 20" aria-hidden="true"><circle class="meter-track" cx="10" cy="10" r="7"></circle><circle class="meter-fill" cx="10" cy="10" r="7"></circle></svg><span class="meter-pct"></span></button>
+        <button id="mic-btn" class="icon-btn" title="Dictate (hold Space in an empty box, or Ctrl+Alt+V)" aria-label="Dictate" data-icon="mic"></button>
+        <button id="stop-btn" class="round-btn hidden" title="Stop (Esc)" aria-label="Stop" data-icon="stop"></button>
+        <button id="send-btn" class="round-btn" title="Send (Enter)" aria-label="Send" data-icon="arrow-up"></button>
       </div>
     </div>
-    <div id="statusbar"><span id="session-stats"></span></div>
   </footer>
 
-  <div id="scrim" class="hidden"></div>
-  <aside id="drawer" class="hidden" aria-label="Settings and tools">
+  <aside id="drawer" class="hidden" aria-label="History and settings">
     <div class="drawer-head">
+      <button class="icon-btn" id="drawer-close" title="Back" aria-label="Back" data-icon="arrow-left"></button>
       <div class="drawer-tabs" role="tablist">
         <button class="drawer-tab" data-tab="history" role="tab">History</button>
         <button class="drawer-tab" data-tab="settings" role="tab">Settings</button>
         <button class="drawer-tab" data-tab="approvals" role="tab">Permissions</button>
         <button class="drawer-tab" data-tab="memory" role="tab">Memory</button>
       </div>
-      <button class="icon-btn" id="drawer-close" title="Close" aria-label="Close" data-icon="x"></button>
     </div>
     <div id="panel-history" class="panel hidden"></div>
     <div id="panel-settings" class="panel hidden"></div>
@@ -311,6 +343,9 @@ class ChatViewProvider {
       fastModel: cfg.fastModel,
       provider: cfg.provider,
       host: cfg.host,
+      hasApiKey: !!cfg.apiKey, // whether one is saved, never the key itself
+      thinking: cfg.thinking,
+      permissionMode: this.permissionMode,
       autoApprove: !!cfg.autoApprove,
       approvalPolicy: cfg.approvalPolicy,
       sandboxMode: cfg.sandboxMode,
@@ -321,9 +356,245 @@ class ChatViewProvider {
       approveForMe: cfg.approveForMe,
       useTerminal: cfg.useTerminal,
       animateEdits: c.get('animateEdits') !== false,
+      notifications: c.get('notifications') !== false,
+      voiceAutoSend: !!c.get('voice.autoSend'),
+      voiceEngine: c.get('voice.engine') || 'local',
+      voiceModel: c.get('voice.model') || 'auto',
       profiles: Object.keys(c.get('profiles') || {}),
       activeProfile: this.activeProfile || c.get('activeProfile') || '',
     };
+  }
+
+  // ---------- voice ----------
+  postVoice(state, extra = {}) {
+    this.voiceState = state;
+    this.post({ type: 'voice', state, talking: this.talking, ...extra });
+  }
+
+  // Names the speaker is likely to say, taken from the file on screen.
+  voicePrompt() {
+    const editor = vscode.window.activeTextEditor;
+    const files = editor ? [require('path').basename(editor.document.fileName)] : [];
+    return vocabulary(editor?.document.getText(), files);
+  }
+
+  // Voice can start: the panel is open and speech is installed.
+  async voiceReady() {
+    if (!this.view?.visible) await vscode.commands.executeCommand('cortex.chatView.focus');
+    const st = this.voice.status();
+    if (st.ready) return true;
+    this.postVoice(st.recorder ? 'needsSetup' : 'error', { message: st.reason });
+    return false;
+  }
+
+  async setupVoice() {
+    try {
+      await this.voice.setup((message) => this.postVoice('settingUp', { message }));
+      this.postVoice('idle', { message: 'Voice is ready.' });
+    } catch (err) {
+      logger.log(`voice setup failed: ${err.message}`);
+      this.postVoice('needsSetup', { message: `Setup failed: ${err.message}` });
+    }
+  }
+
+  // Push to talk: what was said goes into the message box to read over, or
+  // straight out when voice.autoSend is on.
+  async dictate() {
+    if (this.voice.rec) return this.voice.stop();
+    if (this.voiceState === 'transcribing' || this.voiceState === 'settingUp') return;
+    if (!(await this.voiceReady())) return;
+    this.postVoice('listening');
+    try {
+      const pending = this.voice.listen({ prompt: this.voicePrompt() });
+      pending.catch(() => {});
+      const text = await this.afterRecording(pending);
+      this.postVoice('idle', text ? {} : { message: 'Nothing heard.' });
+      if (!text) return;
+      if (vscode.workspace.getConfiguration('cortex').get('voice.autoSend')) await this.onSend(text);
+      else this.post({ type: 'voiceText', text });
+    } catch (err) {
+      this.postVoice('error', { message: err.message });
+    }
+  }
+
+  // Shows "transcribing" from the moment recording ends.
+  async afterRecording(pending) {
+    let done = false;
+    const watch = setInterval(() => {
+      if (!this.voice.rec && !done && this.voiceState === 'listening') this.postVoice('transcribing');
+    }, 60);
+    try {
+      return await pending;
+    } finally {
+      done = true;
+      clearInterval(watch);
+    }
+  }
+
+  // Hands-free: listen, send, read the answer aloud, listen again. Approvals
+  // still need a click or a key: a misheard word must not run a command.
+  async talk() {
+    if (this.talking) return this.endTalk();
+    if (!(await this.voiceReady())) return;
+    this.talking = true;
+    try {
+      while (this.talking) {
+        this.postVoice('listening');
+        const text = await this.afterRecording(this.voice.listen({ autoStop: true, prompt: this.voicePrompt() }));
+        if (!this.talking) break;
+        if (!text) return this.endTalk('Voice conversation ended: nothing heard.');
+        if (/^(?:please )?(?:stop|exit|end|quit) (?:voice|listening|talking|conversation)\b/i.test(text)) return this.endTalk();
+        this.lastReply = null;
+        this.postVoice('thinking');
+        await this.onSend(text);
+        if (!this.talking) break;
+        this.postVoice('speaking');
+        await this.voice.speak(this.lastReply || 'That did not finish. The details are on screen.');
+      }
+    } catch (err) {
+      this.endTalk();
+      this.postVoice('error', { message: err.message });
+    }
+  }
+
+  endTalk(message) {
+    this.talking = false;
+    this.voice.cancel();
+    this.postVoice('idle', message ? { message } : {});
+  }
+
+  // ---------- context ----------
+  // What the next request would hold right now, for the times there is no
+  // request in flight to measure.
+  async postContext() {
+    const root = this.root;
+    if (!root) return;
+    const seq = (this.contextSeq = (this.contextSeq || 0) + 1);
+    try {
+      const cfg = this.cfg();
+      const target = { host: cfg.host, provider: cfg.provider, model: cfg.model };
+      const [budget, mode] = await Promise.all([resolveContextBudget({ ...target, configured: cfg.contextBudgetTokens }), resolveToolMode({ ...target, toolCalling: cfg.toolCalling })]);
+      if (seq !== this.contextSeq || this.busy) return; // superseded, or a turn is reporting real numbers
+      const native = mode === 'native';
+      const ctx = { host: cfg.host, webhookUrl: cfg.webhookUrl, delegateConfig: {} };
+      const memoryNotes = loadMemoryNotes(root);
+      const system = buildSystemPrompt({ memoryNotes, cwd: root, openFile: undefined, planMode: this.mode === 'plan', selection: undefined, ctx, nativeTools: native, model: cfg.model });
+      const toolsText = native ? JSON.stringify(apiToolsFor({ root, ctx })) : toolListForPrompt({ root, ctx });
+      const messages = this.history.length ? buildContextMessages(system, this.history, native ? Math.max(1000, budget - Math.ceil(toolsText.length / 4)) : budget).slice(1) : [];
+      this.post({
+        type: 'context',
+        budget,
+        parts: contextBreakdown({ system, memoryNotes, rules: loadProjectRules(root), tasks: loadTasks(root), toolsText, toolsInSystem: !native, messages }),
+        stats: this.stats,
+      });
+    } catch (err) {
+      logger.log(`context estimate failed: ${err.message}`);
+    }
+  }
+
+  // ---------- memory ----------
+  postMemory() {
+    const root = this.root;
+    if (!root) return;
+    const raw = loadMemoryNotes(root);
+    this.post({ type: 'memory', notes: parseNotes(raw).map((n) => ({ text: n.text, date: n.date })), tokens: Math.ceil(raw.length / 4), files: listRuleFiles(root) });
+  }
+
+  addMemory(text) {
+    const root = this.root;
+    const note = String(text || '').replace(/\s*\n\s*/g, ' ').trim();
+    if (!root || !note) return;
+    appendMemoryNote(root, note);
+    this.postMemory();
+    this.postContext();
+  }
+
+  async exportChat() {
+    const lines = simplifyHistoryForDisplay(this.history).map((/** @type {any} */ m) => {
+      if (m.role === 'user') return `## You\n\n${m.text}`;
+      if (m.role === 'assistant') return m.text;
+      if (m.role === 'tool') {
+        const what = m.args?.command || m.args?.path || m.args?.pattern || '';
+        const fence = /```/.test(m.result || '') ? '~~~' : '```';
+        return `**${m.name}** ${what ? `\`${String(what).split('\n')[0]}\`` : ''}${m.result ? `\n\n${fence}\n${m.result}\n${fence}` : ''}`;
+      }
+      return `_${m.text}_`;
+    });
+    if (!lines.length) return void this.post({ type: 'notice', text: 'Nothing to export yet.' });
+    const doc = await vscode.workspace.openTextDocument({ language: 'markdown', content: `# ${this.view?.title || 'Cortex conversation'}\n\n${lines.join('\n\n')}\n` });
+    await vscode.window.showTextDocument(doc);
+  }
+
+  // Something needs the user and they are looking elsewhere.
+  alert(text) {
+    if (this.view && !this.view.visible) this.view.badge = { value: 1, tooltip: text };
+    if (vscode.window.state && !vscode.window.state.focused && vscode.workspace.getConfiguration('cortex').get('notifications') !== false) {
+      notify('Cortex', text);
+    }
+  }
+
+  // One selector for what used to be two (Act/Plan and Ask/Auto).
+  get permissionMode() {
+    if (this.mode === 'plan') return 'plan';
+    const cfg = this.cfg();
+    if (cfg.autoApprove || ['never', 'full-auto'].includes(cfg.approvalPolicy)) return 'auto';
+    return this.context.workspaceState.get('cortex.autoEdits', false) ? 'edits' : 'ask';
+  }
+
+  async setPermissionMode(value) {
+    if (!['ask', 'edits', 'plan', 'auto'].includes(value)) return;
+    this.mode = value === 'plan' ? 'plan' : 'act';
+    if (value !== 'plan') {
+      this.context.workspaceState.update('cortex.autoEdits', value === 'edits');
+      const cfg = this.cfg();
+      const c = vscode.workspace.getConfiguration('cortex');
+      if (!!cfg.autoApprove !== (value === 'auto')) await c.update('autoApprove', value === 'auto', vscode.ConfigurationTarget.Workspace);
+      if (value !== 'auto' && ['never', 'full-auto'].includes(cfg.approvalPolicy)) await c.update('approvalPolicy', 'untrusted', vscode.ConfigurationTarget.Global);
+    }
+    this.postConfig();
+  }
+
+  // The model list doubles as the connection check: the panel says up front
+  // when the server is unreachable instead of after a message fails.
+  async refreshModels() {
+    const cfg = this.cfg();
+    try {
+      const list = await listModels({ host: cfg.host, provider: cfg.provider, apiKey: cfg.apiKey });
+      this.models = list.filter((m) => !/embed/i.test(m.name)).map((m) => ({ name: m.name, size: m.size || 0, cloud: cfg.provider === 'ollama' && isCloudName(m.name) }));
+      this.post({ type: 'models', items: this.models, error: null });
+    } catch (err) {
+      this.models = [];
+      this.post({ type: 'models', items: [], error: err.message || 'unreachable' });
+    }
+  }
+
+  // After a turn: if a local model did not fit on the GPU, say so once and
+  // offer one that is already installed and would. This is the difference
+  // between a reply in a second and one in a minute, and nothing else in the
+  // interface explains it.
+  async hintIfSlow() {
+    const cfg = this.cfg();
+    if (cfg.provider !== 'ollama' || isCloudName(cfg.model) || this.perfHinted.has(cfg.model)) return;
+    const loaded = await loadedModel({ host: cfg.host, model: cfg.model });
+    if (!loaded || !loaded.vram || loaded.gpuShare > 0.8) return;
+    this.perfHinted.add(cfg.model);
+    const better = this.models
+      .filter((m) => !m.cloud && m.name !== cfg.model && /coder|codestral|devstral|starcoder|granite-code/i.test(m.name) && m.size > 0 && m.size < loaded.vram * 0.75)
+      .sort((a, b) => b.size - a.size)[0];
+    this.post({ type: 'perfHint', model: cfg.model, gpuPercent: Math.round(loaded.gpuShare * 100), suggest: better?.name || null });
+  }
+
+  async openWorkspaceFile(rel, line) {
+    const root = this.root;
+    if (!root || typeof rel !== 'string') return;
+    try {
+      const { safePath } = require('./tools.cjs');
+      const uri = vscode.Uri.file(safePath(root, rel));
+      const at = Math.max(0, (Number(line) || 1) - 1);
+      await vscode.window.showTextDocument(uri, { preview: true, selection: new vscode.Range(at, 0, at, 0) });
+    } catch {
+      // not a file here — a click on something that merely looked like a path
+    }
   }
 
   postConfig() {
@@ -333,6 +604,7 @@ class ChatViewProvider {
   // What the empty panel shows instead of a greeting: where you are, what
   // state the repository is in, and what you were last doing here.
   postWorkspaceInfo() {
+    this.updateTitle();
     const root = this.root;
     if (!root) {
       this.post({ type: 'workspaceInfo', name: null });
@@ -384,6 +656,10 @@ class ChatViewProvider {
         this.post({ type: 'restoreSession', id: this.sessionId, messages: simplifyHistoryForDisplay(this.history) });
         this.postEditorContext();
         this.postWorkspaceInfo();
+        this.postQueue();
+        this.refreshModels();
+        this.postContext();
+        this.postVoice('idle');
         this.post({ type: 'autoApproveTools', tools: MUTATING_TOOLS, enabled: this.autoApproveTools });
         // The webview restarts on reload with a fresh, idle UI; the provider
         // may not be idle. Without this the two disagree and the panel shows
@@ -405,7 +681,7 @@ class ChatViewProvider {
         this.cancelTurn();
         break;
       case 'approve':
-        this.resolveApproval(msg.id, msg.approved);
+        this.resolveApproval(msg.id, msg.approved, { feedback: msg.feedback, always: msg.always });
         break;
       case 'newChat':
         this.newChat();
@@ -420,12 +696,29 @@ class ChatViewProvider {
         this.activeProfile = msg.name || '';
         this.postConfig();
         break;
+      case 'setPermissionMode':
+        await this.setPermissionMode(msg.value);
+        break;
+      case 'refreshModels':
+        await this.refreshModels();
+        break;
+      case 'openFile':
+        await this.openWorkspaceFile(msg.path, msg.line);
+        break;
+      case 'showTerminal':
+        terminal.show();
+        break;
+      case 'unqueue':
+        this.queue.splice(Number(msg.index), 1);
+        this.postQueue();
+        break;
       case 'openDiff':
         await this.openDiff(msg.diffId);
         break;
       case 'setMode':
         this.mode = msg.mode === 'plan' ? 'plan' : 'act';
         this.post({ type: 'mode', mode: this.mode });
+        this.postConfig();
         break;
       case 'setAutoApproveTool': {
         const set = new Set(this.autoApproveTools);
@@ -444,8 +737,15 @@ class ChatViewProvider {
         // Only the settings the panel offers, each checked against what it may hold.
         const allowed = PANEL_SETTINGS[msg.key];
         if (!allowed || !allowed(msg.value)) break;
-        await vscode.workspace.getConfiguration('cortex').update(msg.key, msg.value, vscode.ConfigurationTarget.Global);
+        {
+          // Change it where it is set: a workspace value would otherwise
+          // keep winning and the control would appear to do nothing.
+          const c = vscode.workspace.getConfiguration('cortex');
+          const inWorkspace = c.inspect?.(msg.key)?.workspaceValue !== undefined;
+          await c.update(msg.key, msg.value, inWorkspace ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
+        }
         this.postConfig();
+        if (['provider', 'host', 'apiKey'].includes(msg.key)) this.refreshModels();
         break;
       }
       case 'runCommand':
@@ -457,17 +757,49 @@ class ChatViewProvider {
         break;
       case 'getMemory': {
         const root = this.root;
-        this.post({ type: 'memoryContent', content: root ? loadMemoryNotes(root) : '' });
+        if (root) this.postMemory();
         break;
       }
       case 'saveMemory': {
         const root = this.root;
         if (root) {
           setMemoryNotes(root, msg.content || '');
-          this.post({ type: 'memoryContent', content: loadMemoryNotes(root) });
+          this.postMemory();
         }
         break;
       }
+      case 'addMemory':
+        this.addMemory(msg.text);
+        break;
+      case 'removeMemory':
+        if (this.root) removeNote(this.root, Number(msg.index), msg.text);
+        this.postMemory();
+        this.postContext();
+        break;
+      case 'openMemory': {
+        // Only MEMORY.md and the instruction files this panel itself listed.
+        const file = msg.file ? listRuleFiles(this.root).find((f) => f.file === msg.file)?.file : this.root && require('path').join(this.root, MEMORY_PATH);
+        if (file) {
+          if (!msg.file && !require('fs').existsSync(file)) setMemoryNotes(this.root, '');
+          await vscode.window.showTextDocument(vscode.Uri.file(file));
+        }
+        break;
+      }
+      case 'getContext':
+        if (!this.busy) await this.postContext();
+        break;
+      case 'compact':
+        if (!this.busy) await this.compactHistory();
+        await this.postContext();
+        break;
+      case 'voice':
+        if (msg.action === 'dictate') await this.dictate();
+        else if (msg.action === 'stop') this.voice.stop();
+        else if (msg.action === 'cancel') this.endTalk();
+        else if (msg.action === 'talk') await this.talk();
+        else if (msg.action === 'skip') this.voice.stopSpeaking();
+        else if (msg.action === 'setup') await this.setupVoice();
+        break;
       case 'listSessions':
         this.sendSessions();
         break;
@@ -523,7 +855,15 @@ class ChatViewProvider {
   // stayed parked on them forever, and a later click on Approve ran the
   // action anyway — after the user had pressed Stop.
   cancelTurn() {
+    if (this.talking) this.endTalk();
     this.abortController?.abort();
+    // Stop means stop: what was waiting goes back to the composer, not out.
+    if (this.queue.length) {
+      const text = this.queue.map((q) => q.text).filter(Boolean).join('\n');
+      this.queue = [];
+      this.postQueue();
+      if (text) this.post({ type: 'insertText', text });
+    }
     for (const [id, resolve] of this.pendingApprovals) {
       resolve(false);
       this.post({ type: 'approvalCancelled', id });
@@ -572,7 +912,10 @@ class ChatViewProvider {
     if (this.busy) this.cancelTurn();
     this.sessionId = id;
     this.history = loadHistory(root, id);
+    this.stats = { in: 0, out: 0, requests: 0, generateMs: 0, timedOut: 0 };
+    this.postContext();
     this.restoreCheckpoints();
+    this.updateTitle();
     this.post({ type: 'restoreSession', id, messages: simplifyHistoryForDisplay(this.history) });
   }
 
@@ -613,16 +956,40 @@ class ChatViewProvider {
     this.revertable.clear();
     this.diffShownFor.clear();
     this.checkpoints = [];
+    this.sessionAllow = { tools: new Set(), commands: [] };
+    this.stats = { in: 0, out: 0, requests: 0, generateMs: 0, timedOut: 0 };
     this.post({ type: 'cleared' });
+    this.postContext();
     this.postWorkspaceInfo();
   }
 
-  resolveApproval(id, approved) {
+  /**
+   * @param {string} id
+   * @param {boolean} approved
+   * @param {{feedback?: string, always?: boolean}} [extra]  what to do instead / stop asking for this
+   */
+  resolveApproval(id, approved, { feedback, always } = {}) {
     const resolve = this.pendingApprovals.get(id);
-    if (resolve) {
-      resolve(approved);
-      this.pendingApprovals.delete(id);
+    if (!resolve) return;
+    this.pendingApprovals.delete(id);
+    const pending = this.approvalInfo;
+    if (approved && always && pending?.id === id && pending.always) pending.always.apply();
+    const text = typeof feedback === 'string' ? feedback.trim() : '';
+    resolve(!approved && text ? { approved: false, feedback: text } : !!approved);
+  }
+
+  // What "don't ask again" would mean for this call, or null when it must
+  // not be offered: never for a destructive command, nor for a chained one,
+  // where trusting the first word would trust whatever follows it.
+  alwaysOption(name, args) {
+    const kind = tools[name]?.kind;
+    if (kind === 'edit') return { label: 'Yes, and allow all edits', apply: () => this.setPermissionMode('edits') };
+    if (kind === 'command' && args.command) {
+      if (classifyCommand(args.command).dangerous || chainsCommands(args.command)) return null;
+      const prefix = commandPrefix(args.command);
+      return prefix ? { label: `Yes, and don't ask again for "${prefix}"`, apply: () => this.sessionAllow.commands.push(prefix) } : null;
     }
+    return { label: "Yes, and don't ask again for this", apply: () => this.sessionAllow.tools.add(name) };
   }
 
   // `id` here is the tool call's own callId (from agentLoop), so the
@@ -638,8 +1005,14 @@ class ChatViewProvider {
         this.diffProvider.store(diffId, preview);
       }
       if (preview && preview.before !== undefined) this.diffShownFor.add(id);
+      const always = this.alwaysOption(name, args);
+      this.alert(`Needs your approval: ${tools[name].kind === 'command' && args.command ? args.command.split('\n')[0].slice(0, 80) : name.replace(/_/g, ' ')}`);
+      this.approvalInfo = { id, always };
+      const risk = tools[name].kind === 'command' && args.command ? classifyCommand(args.command) : null;
       this.post({
         type: 'needsApproval',
+        always: always?.label || null,
+        danger: risk?.dangerous ? risk.why : null,
         id,
         name,
         args,
@@ -717,9 +1090,35 @@ class ChatViewProvider {
     }
   }
 
+  // Net change per file over a turn: several edits to one file are one row.
+  changedFiles(callIds) {
+    const byPath = new Map();
+    for (const id of callIds) {
+      const snap = this.revertable.get(id);
+      if (!snap) continue;
+      if (snap.renameFrom) {
+        byPath.set(snap.renameTo, { path: snap.renameTo, add: 0, del: 0, note: `from ${snap.renameFrom}` });
+        continue;
+      }
+      for (const f of snap.files || [snap]) {
+        const first = byPath.get(f.path);
+        byPath.set(f.path, { before: first && first.before !== undefined ? first.before : f.before, after: f.after, created: first ? first.created : !!f.created, path: f.path });
+      }
+    }
+    return [...byPath.values()].map((f) => {
+      if (f.note) return f;
+      const v = buildDiffView(f.before || '', f.after || '');
+      return { path: f.path, add: v.add, del: v.del, note: f.created ? 'new' : f.after === '' ? 'deleted' : '' };
+    });
+  }
+
   slashCommandList() {
     const builtin = [
       { name: 'compact', description: 'Summarize the conversation to free up context' },
+      { name: 'context', description: 'See what is using up the context' },
+      { name: 'memory', description: 'Notes and instruction files Cortex uses' },
+      { name: 'voice', description: 'Talk with Cortex hands-free' },
+      { name: 'export', description: 'Open this conversation as Markdown' },
       { name: 'init', description: 'Write .cortexrules from this project\'s layout' },
       { name: 'clear', description: 'Start over, discarding this conversation' },
       { name: 'help', description: 'Show available commands' },
@@ -742,7 +1141,7 @@ class ChatViewProvider {
     // starts with "/" (a pasted file path, a shell command the user is
     // quoting, etc.) isn't one of these and should just go to the model —
     // erroring on it would be a surprising trap for ordinary chat text.
-    if (!['clear', 'compact', 'init', 'help'].includes(cmd)) return false;
+    if (!['clear', 'compact', 'init', 'help', 'context', 'memory', 'voice', 'export'].includes(cmd)) return false;
 
     switch (cmd) {
       case 'clear':
@@ -763,6 +1162,22 @@ class ChatViewProvider {
           return true;
         }
         await this.initProjectRules();
+        return true;
+
+      case 'context':
+        this.post({ type: 'openContext' });
+        return true;
+
+      case 'memory':
+        this.post({ type: 'openTab', tab: 'memory' });
+        return true;
+
+      case 'voice':
+        this.talk();
+        return true;
+
+      case 'export':
+        await this.exportChat();
         return true;
 
       case 'help':
@@ -804,7 +1219,7 @@ class ChatViewProvider {
     const cfg = this.cfg();
     try {
       const before = this.history.length;
-      const chatOpts = { host: cfg.host, provider: cfg.provider, apiKey: cfg.apiKey, model: cfg.model };
+      const chatOpts = { host: cfg.host, provider: cfg.provider, apiKey: cfg.apiKey, model: cfg.model, thinking: cfg.thinking };
       const budgetTokens = await resolveContextBudget({ ...chatOpts, configured: cfg.contextBudgetTokens });
       const res = await summarizeHistory({ history: this.history, chatOpts, budgetTokens, keepTail: false, logFn: (m) => logger.log(m) });
       if (!res.ok) throw new Error(res.reason);
@@ -850,14 +1265,17 @@ class ChatViewProvider {
       this.post({ type: 'banner', text: 'Open a folder/workspace to start using Cortex.' });
       return;
     }
+    // "# use pnpm" saves a note instead of starting a turn
+    const note = !image && String(text).match(/^#\s+([^\n]+)$/);
+    if (note) {
+      this.addMemory(note[1]);
+      this.post({ type: 'memorySaved', text: note[1] });
+      return;
+    }
     if (this.busy) {
-      // Silently dropping the message is what made a stuck busy flag look
-      // like a dead extension: the user types, nothing happens, no reason
-      // given. Say so, and offer the way out.
-      this.post({
-        type: 'error',
-        text: 'Cortex is still working on the previous message. Press Stop to cancel it, then try again.',
-      });
+      // Typed while a turn is running: hold it and send it when the turn ends.
+      this.queue.push({ text, image });
+      this.postQueue();
       return;
     }
     this.post({ type: 'userMessage', text, image });
@@ -882,7 +1300,32 @@ class ChatViewProvider {
       this.abortController = null;
       this.post({ type: 'busy', value: false });
       this.postWorkspaceInfo();
+      this.postContext();
+      this.hintIfSlow().catch(() => {});
     }
+    const next = this.queue.shift();
+    if (next) {
+      this.postQueue();
+      await this.onSend(next.text, next.image);
+    }
+  }
+
+  // The panel has no header of its own: the conversation's title and the
+  // New/History/Settings buttons live in VS Code's title bar for the view.
+  updateTitle() {
+    if (!this.view) return;
+    const first = this.history.find((m) => m.role === 'user' && !/^(TOOL_RESULT|\[Earlier conversation summary\])/.test(String(m.content || '')));
+    const text = first ? stripAttachments(first.content).replace(/\s+/g, ' ').trim().slice(0, 60) : '';
+    this.view.title = text || 'New chat';
+  }
+
+  async openTab(tab) {
+    await vscode.commands.executeCommand('cortex.chatView.focus');
+    this.post({ type: 'openTab', tab });
+  }
+
+  postQueue() {
+    this.post({ type: 'queue', items: this.queue.map((q) => q.text || '(image)') });
   }
 
   // The body of a turn. Split out so onSend's finally always runs, whatever
@@ -911,15 +1354,19 @@ class ChatViewProvider {
     const userMsg = { role: 'user', content: mentioned.content || '(see attached image)' };
     if (image) userMsg.images = [image.replace(/^data:[^,]+,/, '')];
     history.push(userMsg);
+    this.updateTitle();
 
     const cfg = this.cfg();
     logger.log(
       `session=${sessionId} mode=${this.mode} model=${cfg.model} user message (${(text || '').length} chars${image ? ' + image' : ''}): ${(text || '').slice(0, 120)}`
     );
     let memoryNotes = loadMemoryNotes(root);
-    if (cfg.provider !== 'openai-compatible') {
+    // Picking out relevant notes loads a second (embedding) model, which on a
+    // small GPU evicts the chat model on every message. Only worth it once
+    // the notes are too long to simply send.
+    if (cfg.provider !== 'openai-compatible' && memoryNotes.length > 6000) {
       try {
-        const relevant = await retrieveRelevantNotes(root, cfg.host, text, 8);
+        const relevant = await retrieveRelevantNotes(root, cfg.host, text, 12, parseNotes(memoryNotes).map((n) => n.text));
         if (relevant) memoryNotes = relevant;
       } catch {
         // fall back to the full flat notes already loaded above
@@ -940,6 +1387,25 @@ class ChatViewProvider {
     const startedAt = Date.now();
     const turnCallIds = [];
     const callInfo = new Map(); // callId -> {name, args, autoApproved}
+    // A chatty build can print thousands of chunks a second; the panel only
+    // needs a few updates a second.
+    const liveOutput = {
+      id: null,
+      buf: '',
+      timer: null,
+      push(id, chunk) {
+        if (this.id !== id) this.flush();
+        this.id = id;
+        this.buf = (this.buf + chunk).slice(-20_000);
+        if (!this.timer) this.timer = setTimeout(() => this.flush(), 80);
+      },
+      flush() {
+        clearTimeout(this.timer);
+        this.timer = null;
+        if (this.buf) post({ type: 'toolOutput', id: this.id, chunk: this.buf });
+        this.buf = '';
+      },
+    };
     audit.turnStarted(root, {
       sessionId,
       model: cfg.model,
@@ -972,6 +1438,8 @@ class ChatViewProvider {
         contextBudgetTokens: cfg.contextBudgetTokens,
         numCtx: cfg.numCtx,
         toolCalling: cfg.toolCalling,
+        thinking: cfg.thinking,
+        onToolOutput: (callId, chunk) => liveOutput.push(callId, chunk),
         memoryNotes,
         openFile,
         selection,
@@ -1009,8 +1477,19 @@ class ChatViewProvider {
         onRecovery: (_kind, message) => {
           post({ type: 'notice', text: message });
         },
+        onContext: ({ budgetTokens, parts }) => {
+          if (parts) post({ type: 'context', budget: budgetTokens, parts, stats: this.stats });
+        },
         onUsage: (u) => {
-          post({ type: 'usage', ...u, contextBudget: u.contextBudget || cfg.contextBudgetTokens });
+          const st = this.stats;
+          st.in += u.promptTokens;
+          st.out += u.completionTokens;
+          st.requests++;
+          if (u.generateMs) {
+            st.generateMs += u.generateMs;
+            st.timedOut += u.completionTokens; // output tokens that were timed, for tokens per second
+          }
+          post({ type: 'usage', ...u, contextBudget: u.contextBudget || cfg.contextBudgetTokens, stats: st });
         },
         onToolCall: (name, args, callId) => {
           // Keyed by call: parallel read batches report results out of order,
@@ -1022,8 +1501,12 @@ class ChatViewProvider {
           if (
             shouldAutoApprove(name, {
               autoApprove: cfg.autoApprove,
-              autoApproveTools: this.autoApproveTools,
-              autoApproveCommands: cfg.autoApproveCommands,
+              autoApproveTools: [
+                ...this.autoApproveTools,
+                ...this.sessionAllow.tools,
+                ...(this.permissionMode === 'edits' ? Object.keys(tools).filter((n) => tools[n].kind === 'edit') : []),
+              ],
+              autoApproveCommands: [...cfg.autoApproveCommands, ...this.sessionAllow.commands],
               commandArg: tools[name]?.kind === 'command' ? args.command : undefined,
               approvalPolicy: cfg.approvalPolicy,
               sandboxMode: cfg.sandboxMode,
@@ -1037,7 +1520,6 @@ class ChatViewProvider {
           // refused to auto-approve it — worth recording even if the user
           // then approves it by hand.
           if (tools[name]?.kind === 'command' && args.command) {
-            const { classifyCommand } = require('./dangerousCommands.cjs');
             const risk = classifyCommand(args.command);
             if (risk.dangerous) {
               audit.blocked(root, { sessionId, tool: name, reason: risk.why, detail: `${args.command} — ${risk.why}` });
@@ -1057,6 +1539,7 @@ class ChatViewProvider {
           return this.requestApproval(name, args, callId);
         },
         onToolResult: (result, isError, callId, snapshot) => {
+          liveOutput.flush();
           const info = (callId && callInfo.get(callId)) || {};
           audit.toolRan(root, {
             sessionId,
@@ -1089,6 +1572,8 @@ class ChatViewProvider {
           if (snapshot && callId && !isError && !snapshot.files && !snapshot.renameFrom) this.showDiffLive(snapshot, callId);
         },
         onFinal: (finalText, steps) => {
+          this.lastReply = finalText;
+          if (Date.now() - startedAt > 8000) this.alert('Finished. Your answer is ready.');
           post({ type: 'final', text: finalText, steps, elapsedMs: Date.now() - startedAt });
         },
         onError: (message) => {
@@ -1101,7 +1586,7 @@ class ChatViewProvider {
       if (turnCallIds.length > 0) {
         this.checkpoints = this.checkpoints || [];
         this.checkpoints.push({ id: turnId, callIds: turnCallIds, at: Date.now() });
-        post({ type: 'checkpointCreated', id: turnId, callIds: turnCallIds, count: turnCallIds.length });
+        post({ type: 'checkpointCreated', id: turnId, callIds: turnCallIds, count: turnCallIds.length, files: this.changedFiles(turnCallIds) });
       }
       saveHistory(root, sessionId, history);
       touchSession(root, sessionId, history);

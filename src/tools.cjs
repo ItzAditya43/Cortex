@@ -12,7 +12,6 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync, spawn } = require('child_process');
 const { appendMemoryNote } = require('./memory.cjs');
-const { indexNote } = require('./semanticMemory.cjs');
 const { wrapCommand, shellQuote: shq } = require('./sandbox.cjs');
 const { markAgentRead, markAgentWrite, hasSeen } = require('./fileTracker.cjs');
 const { saveTasks, taskProgress } = require('./taskList.cjs');
@@ -44,6 +43,42 @@ let backgroundIdCounter = 0;
 
 const COMMAND_TIMEOUT_MS = 120_000;
 const MAX_COMMAND_TIMEOUT_S = 1800;
+// The second half is for the model: a script that defines functions and never
+// calls them "succeeds" silently, and small models just run it again.
+const NO_OUTPUT = '(command succeeded and printed nothing. If you expected output, the program never prints any)';
+
+// Models write bash. /bin/sh is dash on many systems and the user's own
+// shell may be fish; neither runs `[[ ]]`, `source` or brace expansion.
+let shellPath;
+function commandShell() {
+  if (shellPath !== undefined) return shellPath;
+  shellPath = process.platform === 'win32' ? true : ['/bin/bash', '/usr/bin/bash', '/usr/local/bin/bash'].find((p) => fs.existsSync(p)) || true;
+  return shellPath;
+}
+
+// Plain, non-interactive output: no colour codes, no pagers, no credential
+// prompts. The Electron/VS Code variables the extension host carries would
+// make a child `node` or `code` misbehave.
+function commandEnv() {
+  /** @type {NodeJS.ProcessEnv} */
+  const env = { ...process.env, NO_COLOR: '1', TERM: 'dumb', PAGER: 'cat', GIT_PAGER: 'cat', GIT_TERMINAL_PROMPT: '0' };
+  delete env.FORCE_COLOR;
+  for (const k of Object.keys(env)) if (k === 'ELECTRON_RUN_AS_NODE' || k.startsWith('VSCODE_')) delete env[k];
+  return env;
+}
+
+/**
+ * Terminal output as a reader would finally see it: escape codes dropped,
+ * and a progress line that redraws itself with carriage returns reduced to
+ * its last state.
+ */
+function cleanOutput(text) {
+  return String(text || '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\r+\n/g, '\n')
+    .replace(/[^\n]*\r(?!\n)/g, '');
+}
 
 /**
  * Runs a shell command without blocking the extension host.
@@ -54,16 +89,26 @@ const MAX_COMMAND_TIMEOUT_S = 1800;
  * timeout kills the whole process group, not just the shell wrapper.
  *
  * @param {string} command
- * @param {{cwd: string, timeoutMs?: number, signal?: AbortSignal, maxBytes?: number}} opts
+ * @param {{cwd: string, timeoutMs?: number, signal?: AbortSignal, maxBytes?: number, onData?: (chunk: string) => void}} opts
  * @returns {Promise<{stdout: string, stderr: string, code: number|null, timedOut: boolean, aborted: boolean}>}
  */
-function runShell(command, { cwd, timeoutMs = COMMAND_TIMEOUT_MS, signal, maxBytes = 10 * 1024 * 1024 }) {
+function runShell(command, { cwd, timeoutMs = COMMAND_TIMEOUT_MS, signal, maxBytes = 10 * 1024 * 1024, onData }) {
   return new Promise((resolve) => {
     if (signal?.aborted) {
       resolve({ stdout: '', stderr: '', code: null, timedOut: false, aborted: true });
       return;
     }
-    const proc = spawn(command, { cwd, shell: true, detached: process.platform !== 'win32' });
+    const proc = spawn(command, {
+      cwd,
+      shell: commandShell(),
+      env: commandEnv(),
+      detached: process.platform !== 'win32',
+      // No stdin: a command that stops to ask something gets end-of-input
+      // and fails visibly, instead of hanging until the timeout.
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    proc.stdout.setEncoding('utf8'); // never split a multi-byte character across chunks
+    proc.stderr.setEncoding('utf8');
     let stdout = '';
     let stderr = '';
     let timedOut = false;
@@ -86,16 +131,26 @@ function runShell(command, { cwd, timeoutMs = COMMAND_TIMEOUT_MS, signal, maxByt
     };
     signal?.addEventListener('abort', onAbort);
     proc.stdout.on('data', (d) => {
-      if (stdout.length < maxBytes) stdout += d.toString();
+      if (stdout.length < maxBytes) stdout += d;
+      onData?.(d);
     });
     proc.stderr.on('data', (d) => {
-      if (stderr.length < maxBytes) stderr += d.toString();
+      if (stderr.length < maxBytes) stderr += d;
+      onData?.(d);
     });
+    let finished = false;
     const finish = (code) => {
+      if (finished) return;
+      finished = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       resolve({ stdout, stderr, code, timedOut, aborted });
     };
+    // "close" waits for every holder of the output pipes. A command that
+    // leaves something running ("server &") would keep it open until the
+    // timeout, so once the shell itself is done, give the pipes a moment
+    // and move on.
+    proc.on('exit', (code) => setTimeout(() => finish(code), 1500).unref());
     proc.on('error', (err) => {
       stderr += err.message;
       finish(null);
@@ -211,6 +266,7 @@ async function rgSearch({ pattern, dir, root, glob, ignoreCase, context, literal
   if (ignoreCase) base.push('-i');
   if (word) base.push('-w');
   if (glob) base.push('-g', glob);
+  if (/\n|\\n/.test(pattern)) base.push('--multiline');
   const ctxLines = Math.max(0, Math.min(10, Math.floor(Number(context) || 0)));
   if (ctxLines) base.push('-C', String(ctxLines));
   const rel = path.relative(root, dir) || '.';
@@ -725,28 +781,23 @@ const tools = {
     run: async ({ command, timeout_seconds }, root, ctx) => {
       if (!command) return 'ERROR: command is required';
       const timeoutMs = Math.max(1, Math.min(MAX_COMMAND_TIMEOUT_S, Number(timeout_seconds) || COMMAND_TIMEOUT_MS / 1000)) * 1000;
-      // Prefer VS Code's visible terminal so the user can watch (and keep)
-      // what ran. Sandboxed commands deliberately stay on the child-process
-      // path — bubblewrap wrapping is what provides the containment, and it
-      // doesn't compose with the shell-integration wrapper.
-      if (ctx?.useTerminal && ctx?.sandboxMode !== 'workspace-write') {
-        try {
-          const res = await terminal.runInTerminal(command, root);
-          if (res) {
-            const failed = res.exitCode !== undefined && res.exitCode !== 0;
-            return truncate(
-              `${failed ? `EXIT CODE: ${res.exitCode}\n` : ''}${res.output || '(command produced no output)'}`,
-              LIMITS.command
-            );
-          }
-        } catch {
-          // fall through to the child-process path below
-        }
-      }
       const { command: toRun, sandboxed } = ctx?.sandboxMode === 'workspace-write'
         ? wrapCommand(command, root, { allowNetwork: !!ctx.sandboxAllowNetwork })
         : { command, sandboxed: false };
-      const res = await runShell(toRun, { cwd: root, signal: ctx?.signal, timeoutMs });
+      // Always a child process in the workspace root; the terminal only
+      // mirrors it for a person to watch.
+      const mirror = ctx?.useTerminal ? terminal.startMirror(command) : null;
+      const raw = await runShell(toRun, {
+        cwd: root,
+        signal: ctx?.signal,
+        timeoutMs,
+        onData: (chunk) => {
+          mirror?.write(chunk);
+          ctx?.onOutput?.(chunk);
+        },
+      });
+      mirror?.end(raw.code);
+      const res = { ...raw, stdout: cleanOutput(raw.stdout), stderr: cleanOutput(raw.stderr) };
       const tag = sandboxed ? '[sandboxed]\n' : '';
       if (res.aborted) return `${tag}ERROR: command cancelled by the user`;
       if (res.timedOut) {
@@ -757,7 +808,7 @@ const tools = {
       }
       if (res.code === 0) {
         const out = res.stdout + (res.stderr.trim() ? `\nSTDERR:\n${res.stderr}` : '');
-        return truncate(`${tag}${out.trim() ? out : '(command produced no output)'}`, LIMITS.command);
+        return truncate(`${tag}${out.trim() ? out : NO_OUTPUT}`, LIMITS.command);
       }
       return truncate(`${tag}EXIT CODE: ${res.code}\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`, LIMITS.command);
     },
@@ -766,12 +817,9 @@ const tools = {
   remember: {
     description: 'Save a short, durable note to long-term memory for future sessions (e.g. project conventions, decisions made). Arguments: {"note": string}',
     confirm: false,
-    run: ({ note }, root, ctx) => {
+    run: ({ note }, root) => {
       if (!note) return 'ERROR: note is required';
       appendMemoryNote(root, note);
-      // Fire-and-forget: indexing for semantic recall shouldn't block the
-      // agent loop or fail the tool call if the embedding model is unavailable.
-      if (ctx?.host) indexNote(root, ctx.host, note).catch(() => {});
       return 'OK: saved to long-term memory';
     },
   },
@@ -787,7 +835,7 @@ const tools = {
       const { command: toRun, sandboxed } = ctx?.sandboxMode === 'workspace-write'
         ? wrapCommand(command, root, { allowNetwork: !!ctx.sandboxAllowNetwork })
         : { command, sandboxed: false };
-      const proc = spawn(toRun, { cwd: root, shell: true });
+      const proc = spawn(toRun, { cwd: root, shell: commandShell(), env: commandEnv(), detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
       const entry = { proc, output: [], exitCode: null };
       backgroundProcs.set(id, entry);
       proc.stdout.on('data', (d) => entry.output.push(d.toString()));
@@ -806,7 +854,7 @@ const tools = {
     run: ({ id }) => {
       const entry = backgroundProcs.get(id);
       if (!entry) return `ERROR: no background process with id ${id}`;
-      const out = entry.output.join('');
+      const out = cleanOutput(entry.output.join(''));
       const status = entry.exitCode === null ? 'still running' : `exited with code ${entry.exitCode}`;
       return truncate(`status: ${status}\n\n${out || '(no output yet)'}`, LIMITS.command);
     },
@@ -820,7 +868,7 @@ const tools = {
       const entry = backgroundProcs.get(id);
       if (!entry) return `ERROR: no background process with id ${id}`;
       if (entry.exitCode !== null) return `OK: process ${id} had already exited (code ${entry.exitCode})`;
-      entry.proc.kill();
+      killTree(entry.proc);
       return `OK: sent kill signal to ${id}`;
     },
   },
@@ -1274,16 +1322,23 @@ function apiToolsFor({ root, ctx } = {}) {
   return [...new Set(ordered)].filter((n) => isToolAvailable(n, root, ctx)).map((n) => apiToolFor(n, tools[n]));
 }
 
+// The shell and everything it started: killing only the shell leaves the dev
+// server it launched running and holding its port.
+function killTree(proc) {
+  try {
+    if (process.platform !== 'win32' && proc.pid) process.kill(-proc.pid, 'SIGTERM');
+    else proc.kill();
+  } catch {
+    // already gone
+  }
+}
+
 /** Kills every process started with run_background — called when a front-end exits. */
 function stopAllBackground() {
   for (const entry of backgroundProcs.values()) {
     if (entry.exitCode !== null) continue;
-    try {
-      entry.proc.kill();
-    } catch {
-      // already gone
-    }
+    killTree(entry.proc);
   }
 }
 
-module.exports = { stopAllBackground, globToRegExp, findRg, tools, listFiles, toolListForPrompt, apiToolsFor, isToolAvailable, safePath, registerExternalTool, unregisterExternalTool, runShell };
+module.exports = { cleanOutput, stopAllBackground, globToRegExp, findRg, tools, listFiles, toolListForPrompt, apiToolsFor, isToolAvailable, safePath, registerExternalTool, unregisterExternalTool, runShell };

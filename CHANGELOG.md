@@ -2,6 +2,69 @@
 
 All notable changes to Cortex are documented here.
 
+## [0.4.0] — 2026-12-25
+
+### Added
+- **Voice.** Click the microphone, hold Space in an empty message box, or
+  press Ctrl+Alt+V, and talk; the words go in the message box to read over
+  (or straight out, with `cortex.voice.autoSend`). **Voice conversation**
+  (the + menu, or `/voice`) is hands-free: it listens, works, reads the
+  answer aloud without the code, and listens again. Approvals still need a
+  click or a key. Speech is recognised on your computer with Whisper, using
+  names from your open file so it writes `fetchUser`; recordings are deleted
+  once written down. It installs on request into `~/.cortex/voice`, or can use
+  your API provider instead (`cortex.voice.engine`).
+- **Context usage.** The gauge by the message box shows how full the context
+  is; click it (or `/context`, also in the CLI) for what is using it:
+  instructions, tools, project instructions, memory, conversation, files.
+  It also shows the chat's token totals and speed, and can summarize now.
+- **Memory page.** Each note on its own, with add and forget, plus the
+  instruction files in effect. `# use pnpm` in the message box saves a note.
+- **Desktop notifications** when Cortex finishes or needs approval and VS Code
+  is in the background, and a badge on its icon when the panel is hidden.
+- **Export** a conversation as Markdown (`/export`).
+
+### Fixed
+- Forgetting a note also removes it from semantic recall.
+
+## [0.3.0] — 2026-12-25
+
+### Fixed
+- **Commands work.** They were typed into a live integrated terminal and read
+  back from the screen. Under fish that returned the echoed command instead
+  of its output, and each command started wherever the previous one had
+  `cd`ed to, so the model saw nonsense and "missing" files. Commands now run
+  as their own `bash` process in the workspace folder, with their real output
+  and exit code, streamed into the panel as they run. A read-only "Cortex"
+  terminal mirrors them. Stop kills them; a command waiting for input fails
+  instead of hanging; stopping a background process stops its children too.
+- **Local reasoning models no longer think before every step.** On a laptop
+  that meant minutes of silence per step. `cortex.thinking` (auto, on, off)
+  controls it.
+- **Turns that stopped halfway** on "Let me run the tests…" now carry on, and
+  leaked `<thinking>` blocks and template tokens are removed from replies.
+- Project notes no longer load a second (embedding) model on every message,
+  which pushed the chat model out of a small GPU.
+- An allowlisted command prefix no longer covers chained commands
+  (`npm test && …`) in the extension; the CLI already refused them.
+
+### Changed
+- **New panel.** Your message, then what the agent did as one line of steps:
+  commands with their input and output, edits as numbered diffs, runs of
+  reads and searches folded into one line, and a summary of changed files
+  with Undo. Colours are your VS Code theme's.
+- **Approvals** sit above the message box: yes, yes and don't ask again, no,
+  or type what to do instead. Keys 1 to 3 work.
+- **One permission selector** replaces the mode, approval and sandbox strip:
+  ask before edits, edit automatically, plan, or full auto (Shift+Tab).
+- New chat, History and Settings are in the view's own title bar, which also
+  shows the conversation's title.
+- **Model picker in the message box**, grouped by local and cloud, with sizes.
+- Messages sent while Cortex is working are queued.
+- The panel says when the model server is unreachable, when the chosen model
+  is not installed, and when it is too big for the GPU. Errors come with
+  Retry, Switch model or Provider settings.
+
 ## [0.2.0] — 2026-11-13
 
 ### Added

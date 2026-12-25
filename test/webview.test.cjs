@@ -93,8 +93,11 @@ test('the result of an approved action is shown, with its revert button', () => 
 
   const card = ui.$('.tool-block[data-call-id="c1"]');
   assert.ok(card.querySelector('.diff-add'), 'the proposed diff is shown for review');
-  const approve = [...card.querySelectorAll('.approval-row button')].find((b) => b.textContent === 'Approve');
+  const [approve] = ui.$$('#approval .approval-row button');
+  assert.match(approve.textContent, /Yes/);
+  assert.ok(ui.$('#composer').classList.contains('hidden'), 'the question takes the composer\'s place');
   approve.click();
+  assert.ok(ui.$('#approval').classList.contains('hidden'));
   assert.deepStrictEqual({ ...ui.sent.find((m) => m.type === 'approve') }, { type: 'approve', id: 'c1', approved: true });
 
   ui.post({ type: 'toolResult', id: 'c1', result: 'OK: edited a.js', isError: false, revertAvailable: true, diffView: null });
@@ -108,8 +111,8 @@ test('a rejected action does not repeat the decline text as a result', () => {
   ui.post({ type: 'toolCall', id: 'c2', name: 'run_command', args: { command: 'rm -rf build' } });
   ui.post({ type: 'needsApproval', id: 'c2', name: 'run_command', args: { command: 'rm -rf build' } });
   const card = ui.$('.tool-block[data-call-id="c2"]');
-  assert.match(card.textContent, /\$ rm -rf build/, 'the command being approved is visible');
-  [...card.querySelectorAll('.approval-row button')].find((b) => b.textContent === 'Reject').click();
+  assert.match(ui.$('#approval').textContent, /rm -rf build/, 'the command being approved is visible');
+  [...ui.$$('#approval .approval-row button')].find((b) => /No$/.test(b.textContent)).click();
   ui.post({ type: 'toolResult', id: 'c2', result: 'User declined this action.', isError: true });
   assert.strictEqual(card.querySelector('.tool-body.result'), null);
   assert.match(card.textContent, /Rejected/);
@@ -121,7 +124,7 @@ test('Stop turns an open approval card into "Cancelled" with no live buttons', (
   ui.post({ type: 'needsApproval', id: 'c3', name: 'write_file', args: { path: 'b.js' } });
   ui.post({ type: 'approvalCancelled', id: 'c3' });
   const card = ui.$('.tool-block[data-call-id="c3"]');
-  assert.strictEqual(card.querySelectorAll('.approval-row button').length, 0);
+  assert.strictEqual(ui.$$('.approval-row button').length, 0);
   assert.match(card.textContent, /Cancelled/);
 });
 
@@ -135,7 +138,7 @@ test('a streamed tool call shows as a card, never as raw JSON', async () => {
   const transcript = ui.$('#messages').textContent;
   assert.doesNotMatch(transcript, /TOOL_CALL|secret body/);
   assert.match(transcript, /I will create it\./);
-  assert.match(ui.$('.working').textContent, /Preparing write_file/);
+  assert.match(ui.$('.working').textContent, /Preparing write/);
 
   ui.post({ type: 'toolCall', id: 'c4', name: 'write_file', args: { path: 'x.js', content: 'secret body' } });
   assert.strictEqual(ui.$('.tool-block[data-call-id="c4"] .args').textContent, 'x.js');
@@ -181,16 +184,20 @@ test('a resumed chat replays tool calls as cards', () => {
   assert.match(ui.$('.tool-block').textContent, /OK: edited a\.js/);
 });
 
-test('clicking the model badge opens the model picker', () => {
+test('clicking the model name opens the picker, and picking one switches to it', () => {
   const ui = openPanel();
+  ui.post({ type: 'config', provider: 'ollama', model: 'a:7b', permissionMode: 'ask' });
+  ui.post({ type: 'models', items: [{ name: 'a:7b', size: 4e9 }, { name: 'b:3b', size: 2e9 }, { name: 'c:cloud', size: 300, cloud: true }], error: null });
   ui.$('#model-badge').click();
-  assert.ok(ui.sent.some((m) => m.type === 'selectModel'));
+  assert.ok(ui.$('.popover .checked').textContent.includes('a:7b'));
+  [...ui.$$('.popover .menu-item')].find((b) => b.textContent.includes('b:3b')).click();
+  assert.deepStrictEqual({ ...ui.sent.find((m) => m.type === 'setSetting') }, { type: 'setSetting', key: 'model', value: 'b:3b' });
 });
 
 test('provider settings expose API presets and keep model choice live', () => {
   const ui = openPanel();
   ui.post({ type: 'config', provider: 'ollama', host: 'http://localhost:11434', model: 'qwen2.5-coder:7b' });
-  ui.$('#settings-btn').click();
+  ui.post({ type: 'openTab', tab: 'settings' });
 
   const provider = ui.$('#panel-settings select');
   assert.ok([...provider.options].some((option) => option.textContent === 'OpenRouter'));
@@ -240,4 +247,148 @@ test('the last user message offers Retry and Edit; older ones do not', () => {
   assert.ok(ui.sent.some((m) => m.type === 'retryLast'));
   ui.post({ type: 'attached', paths: ['src/app.js'] });
   assert.match(ui.$('.attached-row').textContent, /src\/app\.js/);
+});
+
+test('an approval can be declined with what to do instead, or trusted from here on', () => {
+  const ui = openPanel();
+  const ask = (id, always) => {
+    ui.post({ type: 'toolCall', id, name: 'run_command', args: { command: 'npm test' } });
+    ui.post({ type: 'needsApproval', id, name: 'run_command', args: { command: 'npm test' }, always });
+  };
+  ask('q1', 'Yes, and don\'t ask again for "npm test"');
+  const fb = ui.$('#approval-feedback');
+  fb.value = 'use pnpm';
+  fb.dispatchEvent(new ui.window.KeyboardEvent('keydown', { key: 'Enter' }));
+  assert.deepStrictEqual({ ...ui.sent.find((m) => m.id === 'q1') }, { type: 'approve', id: 'q1', approved: false, feedback: 'use pnpm' });
+
+  ask('q2', 'Yes, and don\'t ask again for "npm test"');
+  ui.doc.dispatchEvent(new ui.window.KeyboardEvent('keydown', { key: '2' }));
+  assert.deepStrictEqual({ ...ui.sent.find((m) => m.id === 'q2') }, { type: 'approve', id: 'q2', approved: true, always: true });
+
+  ask('q3', null);
+  assert.strictEqual(ui.$$('#approval .opt').length, 2, 'no "don\'t ask again" when the host does not offer it');
+});
+
+test('command output streams in, then shows the exit code without protocol text', () => {
+  const ui = openPanel();
+  ui.post({ type: 'busy', value: true });
+  ui.post({ type: 'toolCall', id: 'x', name: 'run_command', args: { command: 'npm test' } });
+  ui.post({ type: 'toolOutput', id: 'x', chunk: 'running 1\n' });
+  const card = ui.$('[data-call-id="x"]');
+  assert.match(card.querySelector('.io-out').textContent, /running 1/);
+  ui.post({ type: 'toolResult', id: 'x', result: 'EXIT CODE: 1\nSTDOUT:\nrunning 1\nSTDERR:\nboom', isError: false });
+  assert.strictEqual(card.querySelector('.io-out').textContent, 'running 1\nboom');
+  assert.strictEqual(card.querySelector('.status').textContent, 'exit 1');
+});
+
+test('consecutive reads fold into one line; a change starts a new one', () => {
+  const ui = openPanel();
+  for (const [id, name] of [['1', 'read_file'], ['2', 'read_file'], ['3', 'search_code']]) {
+    ui.post({ type: 'toolCall', id, name, args: { path: `${id}.js`, pattern: 'x' }, readOnly: true });
+    ui.post({ type: 'toolResult', id, result: 'ok', isError: false });
+  }
+  assert.strictEqual(ui.$('.group-label').textContent, 'Explored 2 files, 1 search');
+  ui.post({ type: 'toolCall', id: '4', name: 'edit_file', args: { path: 'a.js' } });
+  ui.post({ type: 'toolCall', id: '5', name: 'read_file', args: { path: 'b.js' }, readOnly: true });
+  assert.strictEqual(ui.$$('.group').length, 2);
+});
+
+test('a message typed while working is sent to the host to queue, and Stop shows when the box is empty', () => {
+  const ui = openPanel();
+  ui.post({ type: 'busy', value: true });
+  assert.ok(!ui.$('#stop-btn').classList.contains('hidden'));
+  const input = ui.$('#input');
+  input.value = 'also add tests';
+  input.dispatchEvent(new ui.window.Event('input'));
+  assert.ok(ui.$('#stop-btn').classList.contains('hidden'));
+  input.dispatchEvent(new ui.window.KeyboardEvent('keydown', { key: 'Enter' }));
+  assert.ok(ui.sent.some((m) => m.type === 'send' && m.text === 'also add tests'));
+  ui.post({ type: 'queue', items: ['also add tests'] });
+  assert.match(ui.$('#queue').textContent, /also add tests/);
+});
+
+test('an unreachable server is shown before anything is sent', () => {
+  const ui = openPanel();
+  ui.post({ type: 'config', provider: 'ollama', model: 'a', permissionMode: 'ask' });
+  ui.post({ type: 'models', items: [], error: 'fetch failed' });
+  assert.match(ui.$('.empty-state').textContent, /Ollama is not running/);
+  ui.$('.empty-state [data-act="retry"]').click();
+  assert.ok(ui.sent.some((m) => m.type === 'refreshModels'));
+});
+
+test('the changed-files summary opens files and undoes the turn', () => {
+  const ui = openPanel();
+  ui.post({ type: 'checkpointCreated', id: 't', count: 1, files: [{ path: 'src/a.js', add: 2, del: 1, note: '' }] });
+  ui.$('.changes-row').click();
+  ui.$('.changes .undo').click();
+  assert.ok(ui.sent.some((m) => m.type === 'openFile' && m.path === 'src/a.js'));
+  assert.ok(ui.sent.some((m) => m.type === 'revertTurn'));
+});
+
+test('the context gauge opens a breakdown, corrected by the real token count', () => {
+  const ui = openPanel();
+  ui.post({ type: 'userMessage', text: 'hi' });
+  ui.post({ type: 'context', budget: 8000, parts: { instructions: 1000, tools: 500, rules: 0, memory: 0, conversation: 300, files: 200 } });
+  assert.match(ui.$('#context-meter').textContent, /25%/);
+  ui.$('#context-meter').click();
+  assert.ok(ui.sent.some((m) => m.type === 'getContext'));
+  ui.post({ type: 'usage', contextBudget: 8000, promptTokens: 4000, stats: { in: 4000, out: 100, requests: 1, generateMs: 2000, timedOut: 100 } });
+  const text = ui.$('.ctx').textContent;
+  assert.match(text, /4\.0k of 8\.0k/);
+  assert.match(text, /Tools1\.0k/, 'parts are scaled with the total');
+  assert.match(text, /50 tokens\/s/);
+  ui.$('[data-c="compact"]').click();
+  assert.ok(ui.sent.some((m) => m.type === 'compact'));
+});
+
+test('memory shows each note and instruction file, and can forget or add', () => {
+  const ui = openPanel();
+  ui.post({ type: 'openTab', tab: 'memory' });
+  ui.post({ type: 'memory', tokens: 20, notes: [{ text: 'Use <pnpm>', date: null }], files: [{ path: 'AGENTS.md', file: '/w/AGENTS.md', scope: 'this project', tokens: 12 }] });
+  assert.strictEqual(ui.$('.note-text').textContent, 'Use <pnpm>');
+  ui.$('.note-row button').click();
+  assert.deepStrictEqual({ ...ui.sent.find((m) => m.type === 'removeMemory') }, { type: 'removeMemory', index: 0, text: 'Use <pnpm>' });
+  const add = ui.$('#panel-memory input');
+  add.value = 'Deploy on Fridays';
+  add.dispatchEvent(new ui.window.KeyboardEvent('keydown', { key: 'Enter' }));
+  assert.ok(ui.sent.some((m) => m.type === 'addMemory' && m.text === 'Deploy on Fridays'));
+});
+
+test('dictation: listening shows a bar, Enter finishes, the words land in the box', () => {
+  const ui = openPanel();
+  ui.$('#mic-btn').click();
+  assert.ok(ui.sent.some((m) => m.type === 'voice' && m.action === 'dictate'));
+  ui.post({ type: 'voice', state: 'listening' });
+  assert.match(ui.$('#voice').textContent, /Listening/);
+  ui.post({ type: 'voiceLevel', level: 0.7 });
+  assert.match(ui.$$('.bars i').pop().style.transform, /0\.70/);
+  ui.doc.dispatchEvent(new ui.window.KeyboardEvent('keydown', { key: 'Enter' }));
+  assert.ok(ui.sent.some((m) => m.type === 'voice' && m.action === 'stop'));
+  ui.post({ type: 'voice', state: 'idle' });
+  ui.$('#input').value = 'Please';
+  ui.post({ type: 'voiceText', text: 'rename getUser' });
+  assert.strictEqual(ui.$('#input').value, 'Please rename getUser');
+  assert.ok(!ui.sent.some((m) => m.type === 'send'), 'read it over before it goes');
+});
+
+test('holding Space in an empty box talks; a tap is just a space', async () => {
+  const ui = openPanel();
+  const key = (type) => ui.$('#input').dispatchEvent(new ui.window.KeyboardEvent(type, { key: ' ', bubbles: true, cancelable: true }));
+  key('keydown');
+  key('keyup');
+  assert.strictEqual(ui.$('#input').value, ' ');
+  ui.$('#input').value = '';
+  key('keydown');
+  await new Promise((r) => setTimeout(r, 420));
+  key('keyup');
+  assert.deepStrictEqual(ui.sent.filter((m) => m.type === 'voice').map((m) => m.action), ['dictate', 'stop']);
+});
+
+test('voice asks before installing anything', () => {
+  const ui = openPanel();
+  ui.post({ type: 'voice', state: 'needsSetup' });
+  assert.match(ui.$('#voice-setup').textContent, /never leave it/);
+  assert.ok(!ui.sent.some((m) => m.action === 'setup'));
+  ui.$('#voice-setup .primary').click();
+  assert.ok(ui.sent.some((m) => m.action === 'setup'));
 });

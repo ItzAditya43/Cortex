@@ -70,7 +70,7 @@ function renderTranscript(messages, maxChars) {
  * Summarizes `history` in place.
  * @param {object} opts
  * @param {Array<{role: string, content: string}>} opts.history  mutated on success
- * @param {{host: string, provider?: string, apiKey?: string, model: string, numCtx?: number}} opts.chatOpts
+ * @param {{host: string, provider?: string, apiKey?: string, model: string, numCtx?: number, thinking?: 'auto'|'on'|'off'}} opts.chatOpts
  * @param {number} [opts.budgetTokens]   the context budget the conversation has to fit in
  * @param {boolean} [opts.keepTail]      keep recent exchanges verbatim (default true)
  * @param {AbortSignal} [opts.signal]

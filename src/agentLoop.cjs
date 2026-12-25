@@ -7,9 +7,10 @@
 
 const crypto = require('crypto');
 const { chat } = require('./provider.cjs');
-const { tools, isToolAvailable, apiToolsFor } = require('./tools.cjs');
-const { buildSystemPrompt } = require('./systemPrompt.cjs');
-const { buildContextMessages, estimateTokens, historyTokens, resolveContextBudget } = require('./contextManager.cjs');
+const { tools, isToolAvailable, apiToolsFor, toolListForPrompt } = require('./tools.cjs');
+const { buildSystemPrompt, loadProjectRules } = require('./systemPrompt.cjs');
+const { loadTasks } = require('./taskList.cjs');
+const { contextBreakdown, buildContextMessages, estimateTokens, historyTokens, resolveContextBudget } = require('./contextManager.cjs');
 const { compactHistory } = require('./compactor.cjs');
 const { verifySyntax } = require('./verify.cjs');
 const { pickModel } = require('./router.cjs');
@@ -48,6 +49,40 @@ function claimsAnEdit(text) {
   );
 }
 
+// Removes what models leak into their visible reply: reasoning written inline
+// as <think> tags, and stray tool-call delimiters from their own chat
+// template. Calls written in the common <tool_call>{...}</tool_call> form are
+// turned into the canonical line instead of being lost.
+function cleanReply(text) {
+  return String(text || '')
+    .replace(/<(think|thinking)>[\s\S]*?(?:<\/\1>|$)/gi, '')
+    .replace(/<tool_call>\s*(\{[\s\S]*?\})\s*<\/tool_call>/g, (whole, json) => (/"name"\s*:/.test(json) ? `\nTOOL_CALL: ${json}\n` : whole))
+    .replace(/\]<\]\w+\[>\[/g, '')
+    .replace(/<\|?\/?tool_calls?\|?>/g, '')
+    .replace(/<(?=TOOL_CALL:)/g, '');
+}
+
+// Did the user ask for something to be done, as opposed to explained or
+// shown? Small models answer "write X and run it" with a code block in the
+// chat, which does neither.
+function asksForAction(history) {
+  const last = [...history].reverse().find((m) => m.role === 'user' && !String(m.content || '').startsWith('TOOL_RESULT'));
+  const t = String(last?.content || '').split('<attached_files>')[0];
+  if (/\b(?:explain|describe|show me|example|what(?:'s| is| are| does)|why|how (?:do|does|can|would|to)|don't (?:change|write|edit|run)|do not (?:change|write|edit|run)|without (?:changing|editing))\b/i.test(t)) return false;
+  return /\b(?:run|execute|create|make|write|add|fix|implement|build|install|solve|update|change|rename|refactor|delete|remove|set ?up)\b/i.test(t);
+}
+
+// Does the reply end by announcing an action rather than reporting one?
+// Only the last sentence counts, and an offer or question ("Let me know
+// if...", "Shall I...?") is a real ending.
+function announcesNextStep(text) {
+  const t = String(text || '').replace(/```[\s\S]*?(?:```|$)/g, ' ').trim();
+  if (!t || t.length > 1500) return false;
+  const last = t.split(/(?<=[.!?:])\s+|\n+/).filter((x) => x.trim()).pop() || '';
+  if (/\?\s*$/.test(last) || /let me know|if you(?:'d| would)? (?:like|want|need)/i.test(last)) return false;
+  return /\b(?:let me|let's|i(?:'ll| will| am going to|'m going to)|now i(?:'ll| will)?|next,? i(?:'ll| will)?)\s+(?:\w+\s+){0,2}?(?:run|check|look|read|try|start|create|write|update|fix|explore|search|examine|inspect|verify|test|install|open|list|add|edit|investigate|continue)\b/i.test(last);
+}
+
 // A reply that is only commentary about the nudge itself, rather than a real
 // answer — the model defending itself instead of helping.
 function looksLikeNudgeArtifact(text) {
@@ -79,7 +114,7 @@ function looksLikeNudgeArtifact(text) {
  * @param {string} [opts.escalateModel]   stronger model to switch to after repeated failures
  * @param {string} [opts.testCommand]     run once after a turn that changed files; failures go back to the model
  * @param {(command: string, result: string, failed: boolean) => void} [opts.onTestRun]
- * @param {(usage: {promptTokens: number, completionTokens: number, totalDurationMs: number}) => void} [opts.onUsage]
+ * @param {(usage: {promptTokens: number, completionTokens: number, totalDurationMs: number, generateMs?: number}) => void} [opts.onUsage]
  * @param {(kind: string, message: string) => void} [opts.onRecovery]
  * @param {(token: string) => void} [opts.onThinking]    reasoning tokens from thinking models, for display only
  * @param {(step: number, model: string) => void} [opts.onStep]  a new model request is starting
@@ -88,7 +123,9 @@ function looksLikeNudgeArtifact(text) {
  * @param {(token: string) => void} opts.onToken           streamed assistant text
  * @param {(name: string, args: object, callId: string) => void} opts.onToolCall
  * @param {(name: string, args: object, callId: string) => Promise<boolean|{approved: boolean, feedback?: string}>} opts.requestApproval  called only for tools with confirm:true and autoApprove disabled
- * @param {(info: {budgetTokens: number}) => void} [opts.onContext]   the context budget resolved for this turn
+ * @param {'auto'|'on'|'off'} [opts.thinking]   reasoning before each step (see thinkFlag in ollamaClient.cjs)
+ * @param {(callId: string, chunk: string) => void} [opts.onToolOutput]   live output of a running command
+ * @param {(info: {budgetTokens: number, parts?: object}) => void} [opts.onContext]   the context budget, then what each request is made of
  * @param {(info: {summarized: number, summary?: string}) => void} [opts.onCompact]  the history was auto-compacted
  * @param {(result: string, isError: boolean, callId: string, snapshot?: {path: string, before: string, after: string, created?: boolean,
  *   renameFrom?: string, renameTo?: string, files?: Array<{path: string, before: string, after: string, created?: boolean}>}) => void} opts.onToolResult
@@ -171,6 +208,7 @@ async function runTurn(opts) {
     planMode,
     numCtx,
     toolCalling = 'auto',
+    thinking,
     testCommand,
     onTestRun,
     ctx,
@@ -198,6 +236,8 @@ async function runTurn(opts) {
   let rateLimitBackoffs = 0;
   let autoCompactions = 0;
   let emptyNudged = false;
+  let announceNudged = false;
+  let usedAnyTool = false;
   let parseFailures = 0;
   let stuckOn = null;
   let bookkeepingStreak = 0;
@@ -401,7 +441,7 @@ async function runTurn(opts) {
     let result;
     let isError = false;
     try {
-      result = await tool.run(args, root, toolCtx);
+      result = await tool.run(args, root, { ...toolCtx, onOutput: (chunk) => opts.onToolOutput?.(callId, chunk) });
       if (typeof result !== 'string') result = result == null ? '' : typeof result === 'object' ? JSON.stringify(result) : String(result);
       isError = result.startsWith('ERROR');
     } catch (err) {
@@ -482,7 +522,7 @@ async function runTurn(opts) {
       try {
         const res = await compactHistory({
           history,
-          chatOpts: { host, provider, apiKey, model, numCtx: contextWindow },
+          chatOpts: { host, provider, apiKey, model, numCtx: contextWindow, thinking },
           budgetTokens: budget,
           signal,
           logFn: onLog,
@@ -497,6 +537,18 @@ async function runTurn(opts) {
 
     const canonical = buildContextMessages(system, history, budget);
     const messages = native ? toNativeMessages(canonical) : canonical;
+    opts.onContext?.({
+      budgetTokens: contextBudgetTokens,
+      parts: contextBreakdown({
+        system,
+        memoryNotes,
+        rules: loadProjectRules(root, openFile),
+        tasks: loadTasks(root),
+        toolsText: native ? JSON.stringify(apiTools) : toolListForPrompt({ root, ctx }),
+        toolsInSystem: !native,
+        messages: canonical.slice(1),
+      }),
+    });
     onLog?.(
       `step ${steps}: sending ${messages.length} message(s) to ${activeModel}${routedLabel} (budget ${contextBudgetTokens} tok, ${native ? 'native' : 'text'} tools)`
     );
@@ -513,6 +565,7 @@ async function runTurn(opts) {
         messages,
         temperature,
         numCtx: contextWindow,
+        thinking,
         tools: apiTools,
         onToolCalls: (calls) => nativeCalls.push(...calls),
         signal,
@@ -575,6 +628,13 @@ async function runTurn(opts) {
       }
       if (nativeCalls.length) reply = synthesizeReply(reply, nativeCalls);
     }
+    reply = cleanReply(reply);
+    if (!native && !reply.includes('TOOL_CALL:')) {
+      // the text protocol was asked for; the call came as bare JSON
+      const names = new Set(Object.keys(tools).filter((n) => isToolAvailable(n, root, ctx)));
+      const calls = extractJsonToolCalls(reply, names);
+      if (calls.length) reply = synthesizeReply('', calls);
+    }
 
     const parsed = parseToolCall(reply);
 
@@ -597,15 +657,16 @@ async function runTurn(opts) {
       // with a fence and no edit intended. Doing so replaced a correct
       // explanation with a defensive "I did not intend to change any files",
       // i.e. the guard destroyed the very answer the user asked for.
-      if (/```/.test(reply) && !codeFenceNudged && claimsAnEdit(reply) && !usedMutatingTool && !planMode) {
+      const onlyPasted = !usedAnyTool && asksForAction(history) && /```[^\n]*\n(?:[^\n]*\n){3,}?[^\n]*```/.test(reply);
+      if (/```/.test(reply) && !codeFenceNudged && (claimsAnEdit(reply) || onlyPasted) && !usedMutatingTool && !planMode) {
         codeFenceNudged = true;
         unperformedEditReply = reply; // keep it: the retry may be worse than this
         history.push({ role: 'assistant', content: reply });
         history.push({
           role: 'user',
           content: native
-            ? 'TOOL_RESULT: You described a file change but did not call a tool, so nothing was written. If you meant to change a file, call write_file or edit_file now. If you were only explaining or illustrating, repeat your explanation as your final answer — it was correct, it simply did not modify anything.'
-            : 'TOOL_RESULT: You described a file change but did not call a tool, so nothing was written. If you meant to change a file, respond with a single TOOL_CALL: {"name": "write_file"|"edit_file", "arguments": {...}} line. If you were only explaining or illustrating, repeat your explanation as your final answer — it was correct, it simply did not modify anything.',
+            ? 'TOOL_RESULT: Code in your reply is not saved or run: you did not call a tool, so nothing was written. If you meant to change a file, call write_file or edit_file now. If you were only explaining or illustrating, repeat your explanation as your final answer — it was correct, it simply did not modify anything.'
+            : 'TOOL_RESULT: Code in your reply is not saved or run: you did not call a tool, so nothing was written. If you meant to change a file, respond with a single TOOL_CALL: {"name": "write_file"|"edit_file", "arguments": {...}} line. If you were only explaining or illustrating, repeat your explanation as your final answer — it was correct, it simply did not modify anything.',
         });
         continue;
       }
@@ -618,6 +679,20 @@ async function runTurn(opts) {
         onFinal(unperformedEditReply.trim(), steps);
         return;
       }
+      // "Let me run the tests." — and then nothing. Models announce the next
+      // step and end their turn, which leaves the user to type "continue".
+      // Tell it once to go ahead; if it still only talks, that is the answer.
+      if (!announceNudged && !planMode && steps < maxSteps && announcesNextStep(reply)) {
+        announceNudged = true;
+        onLog?.(`step ${steps}: reply announced a next step without taking it — continuing`);
+        history.push({ role: 'assistant', content: reply });
+        history.push({
+          role: 'user',
+          content: `TOOL_RESULT: You said what you would do next but did not call a tool, so nothing happened. Do it now${native ? ' by calling the tool' : ': respond with the TOOL_CALL line'}. If the task is already finished, give your final answer instead.`,
+        });
+        continue;
+      }
+
       // Before accepting a final answer, if this turn actually changed
       // files, give the project's own test command one chance to catch
       // what pre-diff syntax verification can't (logic errors, broken
@@ -644,6 +719,7 @@ async function runTurn(opts) {
       return;
     }
 
+    usedAnyTool = true;
     history.push({ role: 'assistant', content: reply });
 
     if (!parsed.ok) {
@@ -746,4 +822,4 @@ async function runTurn(opts) {
   );
 }
 
-module.exports = { runTurn, parseToolCall, parseToolCalls, resolveToolMode, callHeader };
+module.exports = { asksForAction, cleanReply, announcesNextStep, runTurn, parseToolCall, parseToolCalls, resolveToolMode, callHeader };

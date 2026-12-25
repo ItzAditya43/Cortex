@@ -109,6 +109,17 @@ function parseToolCall(text) {
     }
   }
 
+  // Complete except for the last closing brace or two, which small models
+  // drop on nested arguments. Only when every string was closed: a call cut
+  // off inside a string is missing content, and must not be run.
+  if (end === -1 && !inString && !inSingle && depth > 0 && depth <= 2) {
+    try {
+      return { attempted: true, ok: true, data: JSON.parse(sanitized.trimEnd() + '}'.repeat(depth)) };
+    } catch {
+      // genuinely malformed — report it below
+    }
+  }
+
   if (end === -1) {
     return { attempted: true, ok: false, error: 'unterminated JSON object (missing closing brace)', raw: after.slice(start) };
   }

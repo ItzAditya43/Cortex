@@ -111,7 +111,44 @@ function setMemoryNotes(root, content) {
   fs.writeFileSync(f, content ?? '');
 }
 
+/**
+ * MEMORY.md as separate notes. Each "- " bullet starts one; lines under it
+ * belong to it, and text a person typed without a bullet counts too.
+ * @param {string} text
+ * @returns {Array<{text: string, date: string|null, from: number, to: number}>} from/to are line numbers, end exclusive
+ */
+function parseNotes(text) {
+  const notes = [];
+  String(text || '')
+    .split('\n')
+    .forEach((line, i) => {
+      if (!line.trim() || /^#/.test(line)) return;
+      const m = line.match(/^[-*]\s+(?:\[(\d{4}-\d\d-\d\d[^\]]*)\]\s*)?(.*)$/);
+      const last = notes[notes.length - 1];
+      if (!m && last && last.to === i && /^\s/.test(line)) {
+        last.text += `\n${line.trim()}`;
+        last.to = i + 1;
+      } else notes.push({ text: (m ? m[2] : line).trim(), date: m?.[1] || null, from: i, to: i + 1 });
+    });
+  return notes;
+}
+
+/** Removes one note; `text` guards against the file having changed since it was listed. */
+function removeNote(root, index, text) {
+  const raw = loadMemoryNotes(root);
+  const note = parseNotes(raw)[index];
+  if (!note || note.text !== text) return false;
+  const lines = raw.split('\n');
+  lines.splice(note.from, note.to - note.from);
+  const left = lines.join('\n').trim();
+  setMemoryNotes(root, left ? `${left}\n` : '');
+  return true;
+}
+
 module.exports = {
+  parseNotes,
+  removeNote,
+  MEMORY_PATH: path.join(DIR, MEMORY_FILE),
   loadHistory,
   saveHistory,
   resetHistory,

@@ -30,10 +30,11 @@ test('parseToolCall: braces inside strings do not break depth counting', () => {
   assert.strictEqual(r.data.arguments.pattern, 'function foo() { return 1; }');
 });
 
-test('parseToolCall: unterminated JSON reports an error', () => {
-  const r = parseToolCall('TOOL_CALL: {"name": "list_dir"');
+test('parseToolCall: a call cut off mid-value reports an error', () => {
+  const r = parseToolCall('TOOL_CALL: {"name": "read_file", "arguments": {"path": "a.');
   assert.strictEqual(r.attempted, true);
   assert.strictEqual(r.ok, false);
+  assert.match(r.error, /unterminated/);
 });
 
 test('parseToolCall: an undoubled regex backslash is kept literally, not a parse failure', () => {

@@ -61,16 +61,17 @@ function stalledError(ms) {
  * @param {Array<{role:string, content:string}>} opts.messages
  * @param {number} [opts.temperature]
  * @param {number} [opts.numCtx]        context window to request (see numCtxFor)
+ * @param {'auto'|'on'|'off'} [opts.thinking]  whether a reasoning model reasons first (see thinkFlag); omitted = the model's own default
  * @param {(chunk: string) => void} [opts.onToken] called with each incremental token as it streams in
  * @param {(chunk: string) => void} [opts.onThinking] reasoning tokens from thinking models (never part of the reply)
  * @param {Array<object>} [opts.tools]   native tool definitions; when given, calls arrive through onToolCalls
  * @param {(calls: Array<{function: {name: string, arguments: object}}>) => void} [opts.onToolCalls]
- * @param {(usage: {promptTokens: number, completionTokens: number, totalDurationMs: number}) => void} [opts.onUsage]
+ * @param {(usage: {promptTokens: number, completionTokens: number, totalDurationMs: number, generateMs?: number}) => void} [opts.onUsage]
  * @param {AbortSignal} [opts.signal]
  * @param {(message: string) => void} [opts.logFn] optional diagnostic sink — never throws, never required
  * @returns {Promise<string>} the full assistant message content
  */
-async function chat({ host, model, messages, temperature = 0.2, numCtx, tools, onToolCalls, onToken, onThinking, onUsage, signal, logFn }) {
+async function chat({ host, model, messages, temperature = 0.2, numCtx, thinking, tools, onToolCalls, onToken, onThinking, onUsage, signal, logFn }) {
   // Idle watchdog: if the model stalls mid-generation (no bytes for 90s —
   // common with an overloaded/hung local model), abort instead of hanging
   // the whole turn forever with the UI stuck on "busy" and no way out.
@@ -98,6 +99,7 @@ async function chat({ host, model, messages, temperature = 0.2, numCtx, tools, o
   try {
     const options = { temperature };
     if (numCtx) options.num_ctx = numCtx;
+    let think = thinking ? await thinkFlag({ host, model, thinking }) : undefined;
 
     let res;
     let connectErr;
@@ -107,10 +109,19 @@ async function chat({ host, model, messages, temperature = 0.2, numCtx, tools, o
         res = await fetch(`${host}/api/chat`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model, messages, stream: true, options, ...(tools && tools.length ? { tools } : {}) }),
+          body: JSON.stringify({ model, messages, stream: true, options, ...(tools && tools.length ? { tools } : {}), ...(think === undefined ? {} : { think }) }),
           signal: idleController.signal,
         });
         connectErr = null;
+        // A few models refuse to have thinking switched; let them be.
+        if (res.status === 400 && think !== undefined) {
+          const why = await res.clone().text().catch(() => '');
+          if (/think/i.test(why)) {
+            think = undefined;
+            attempt--;
+            continue;
+          }
+        }
         break;
       } catch (err) {
         const e = /** @type {Error} */ (err);
@@ -186,6 +197,7 @@ async function chat({ host, model, messages, temperature = 0.2, numCtx, tools, o
                 promptTokens: obj.prompt_eval_count || 0,
                 completionTokens: obj.eval_count || 0,
                 totalDurationMs: obj.total_duration ? Math.round(obj.total_duration / 1e6) : 0,
+                generateMs: obj.eval_duration ? Math.round(obj.eval_duration / 1e6) : 0,
               });
             }
             logFn?.(`response ${full.length} chars (streamed)`);
@@ -282,4 +294,38 @@ function modelInfo({ host, model }) {
   return capabilityCache.get(key);
 }
 
-module.exports = { chat, listModels, numCtxFor, modelInfo, parseParamSize, isCloudName, REPLY_HEADROOM_TOKENS };
+/**
+ * Whether to ask a reasoning model to think before answering.
+ *
+ * Thinking is on by default in these models and is spent on every step of an
+ * agent run. On a hosted model that is quick and worth it. On a laptop it is
+ * hundreds of tokens at a few tokens a second before each tool call — minutes
+ * of apparent silence — so "auto" turns it off for local models.
+ * @returns {Promise<boolean|undefined>} undefined = don't send the option
+ */
+async function thinkFlag({ host, model, thinking }) {
+  const info = await modelInfo({ host, model });
+  if (!info.capabilities.includes('thinking')) return undefined;
+  if (thinking === 'on') return true;
+  if (thinking === 'off') return false;
+  return info.cloud ? undefined : false;
+}
+
+/**
+ * How a loaded model sits in memory, from Ollama's /api/ps. A model that only
+ * partly fits on the GPU runs several times slower than one that fits.
+ * @returns {Promise<{size: number, vram: number, gpuShare: number} | null>}
+ */
+async function loadedModel({ host, model }) {
+  try {
+    const res = await fetch(`${host}/api/ps`, { signal: AbortSignal.timeout(3000) });
+    const data = /** @type {any} */ (await res.json());
+    const m = (data.models || []).find((x) => x.name === model || x.name === `${model}:latest`);
+    if (!m || !m.size) return null;
+    return { size: m.size, vram: m.size_vram || 0, gpuShare: (m.size_vram || 0) / m.size };
+  } catch {
+    return null;
+  }
+}
+
+module.exports = { loadedModel, thinkFlag, chat, listModels, numCtxFor, modelInfo, parseParamSize, isCloudName, REPLY_HEADROOM_TOKENS };

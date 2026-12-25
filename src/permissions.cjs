@@ -17,6 +17,23 @@ function normalizeApprovalPolicy(p) {
   return LEGACY_APPROVAL_ALIASES[p] || p || 'untrusted';
 }
 
+// "npm test -- --watch" -> "npm test"; "ls -la" -> "ls". The prefix an
+// "always allow" answer trusts for the rest of the session.
+function commandPrefix(command) {
+  const words = String(command || '').trim().split(/\s+/);
+  if (!words[0]) return '';
+  const withSub = ['npm', 'pnpm', 'yarn', 'bun', 'git', 'cargo', 'go', 'docker', 'kubectl', 'make', 'npx', 'python', 'python3', 'pip', 'node', 'deno', 'dotnet', 'gradle', 'mvn'];
+  if (withSub.includes(words[0]) && words[1] && !words[1].startsWith('-')) {
+    return words[1] === 'run' && words[2] ? words.slice(0, 3).join(' ') : words.slice(0, 2).join(' ');
+  }
+  return words[0];
+}
+
+// A prefix match must not let "npm test && rm -rf ~" ride in on "npm test".
+function chainsCommands(command) {
+  return /[;&|`\n]|\$\(/.test(String(command || ''));
+}
+
 /**
  * @param {string} toolName
  * @param {{
@@ -68,10 +85,11 @@ function shouldAutoApprove(toolName, policy) {
   // let the user allowlist safe command prefixes (e.g. "npm test", "git status")
   // without blanket-trusting every shell command the model wants to run.
   if (toolName === 'run_command' && typeof policy.commandArg === 'string' && Array.isArray(policy.autoApproveCommands)) {
+    if (chainsCommands(policy.commandArg)) return false;
     const cmd = policy.commandArg.trim();
-    return policy.autoApproveCommands.some((prefix) => prefix && cmd.startsWith(prefix.trim()));
+    return policy.autoApproveCommands.some((prefix) => prefix && (cmd === prefix.trim() || cmd.startsWith(`${prefix.trim()} `)));
   }
   return false;
 }
 
-module.exports = { shouldAutoApprove, normalizeApprovalPolicy };
+module.exports = { commandPrefix, chainsCommands, shouldAutoApprove, normalizeApprovalPolicy };

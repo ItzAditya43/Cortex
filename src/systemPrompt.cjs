@@ -50,6 +50,22 @@ function gitBranch(cwd) {
   return null;
 }
 
+/** The instruction files in effect for the workspace root, for showing to the user. */
+function listRuleFiles(cwd) {
+  const out = [];
+  const add = (file, label, scope) => {
+    try {
+      const chars = fs.readFileSync(file, 'utf8').trim().length;
+      if (chars) out.push({ path: label, file, scope, tokens: Math.ceil(chars / 4) });
+    } catch {
+      // absent
+    }
+  };
+  for (const name of ['CORTEX.md', 'AGENTS.md']) if (!out.length) add(path.join(os.homedir(), '.cortex', name), `~/.cortex/${name}`, 'all projects');
+  if (cwd) for (const name of RULE_FILES) add(path.join(cwd, name), name, 'this project');
+  return out;
+}
+
 function loadProjectRules(cwd, openFile) {
   if (!cwd) return '';
   // Walk leaf -> root first (dirs ends up [nearest, ..., root]), then
@@ -180,4 +196,4 @@ ${projectRules ? `\nProject rules (follow these strictly; if multiple sections c
 ${tasks ? `\nCURRENT TASK LIST (persists across context trimming — keep it updated with save_plan as you finish steps):\n${tasks}` : ''}`;
 }
 
-module.exports = { buildSystemPrompt, loadProjectRules, RULE_FILES };
+module.exports = { listRuleFiles, buildSystemPrompt, loadProjectRules, RULE_FILES };

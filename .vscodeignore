@@ -14,3 +14,4 @@ SMOKE-TEST.md
 test/**
 .vscode-test/**
 .npmignore
+media/screenshot*.png

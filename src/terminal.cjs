@@ -1,16 +1,13 @@
-// Runs commands in VS Code's real integrated terminal instead of an
-// invisible child process.
+// A read-only "Cortex" terminal that shows what the agent ran, as it runs.
 //
-// execSync is fine mechanically, but the user never sees what ran — no
-// scrollback, no colours, no ability to Ctrl-C it or keep using the shell
-// afterwards. Cline uses the real terminal for exactly this reason: when an
-// agent runs commands on your machine, being able to watch them is most of
-// the trust.
-//
-// Needs VS Code's shell integration to read output back (VS Code 1.93+, and
-// only once the shell has reported integration is active). When it isn't
-// available the caller falls back to the child-process path, so this is
-// always an upgrade and never a hard requirement.
+// Commands used to be typed into a live integrated terminal and their output
+// scraped back through shell integration. That was unreliable in ways that
+// made the agent useless: under fish it returned the echoed command line
+// instead of the output, the working directory was whatever the last command
+// left behind, and Stop could not cancel anything. The commands now run as
+// plain child processes (see runShell in tools.cjs) — exact folder, exact
+// output, exact exit code — and this module only mirrors them for a person
+// to watch. Nothing is ever read back from here.
 
 'use strict';
 
@@ -20,96 +17,75 @@ function vscode() {
   try {
     vscodeApi = require('vscode');
   } catch {
-    vscodeApi = null;
+    vscodeApi = null; // not inside the extension host (CLI, tests)
   }
   return vscodeApi;
 }
 
-let terminal = null;
+/** @type {{terminal: any, write: (s: string) => void} | null} */
+let mirror = null;
 
-function getTerminal(cwd) {
+function ensureMirror() {
   const v = vscode();
-  if (!v) return null;
-  if (terminal && terminal.exitStatus === undefined) return terminal;
-  terminal = v.window.createTerminal({ name: 'Cortex', cwd, iconPath: new v.ThemeIcon('hubot') });
-  return terminal;
-}
-
-/** True when we can both run a command and read its output back. */
-function shellIntegrationAvailable(cwd) {
-  const term = getTerminal(cwd);
-  return !!term?.shellIntegration;
+  if (!v?.window?.createTerminal || !v.EventEmitter) return null;
+  if (mirror && mirror.terminal.exitStatus === undefined) return mirror;
+  const emitter = new v.EventEmitter();
+  let opened = false;
+  let pending = ''; // writes before the terminal is first drawn are lost, so hold them
+  const pty = {
+    onDidWrite: emitter.event,
+    open: () => {
+      opened = true;
+      if (pending) emitter.fire(pending);
+      pending = '';
+    },
+    close: () => {
+      mirror = null;
+    },
+  };
+  const terminal = v.window.createTerminal({ name: 'Cortex', pty });
+  mirror = {
+    terminal,
+    write: (s) => {
+      const text = String(s).replace(/\r?\n/g, '\r\n');
+      if (opened) emitter.fire(text);
+      else pending = (pending + text).slice(-200_000);
+    },
+  };
+  return mirror;
 }
 
 /**
- * Runs a command in the visible Cortex terminal and returns its output.
- * @returns {Promise<{ok: true, output: string, exitCode: number|undefined}|null>}
- *   null when the real terminal can't be used and the caller should fall back
+ * Starts mirroring one command. Returns null outside VS Code.
+ * @param {string} command
+ * @returns {{write: (chunk: string) => void, end: (code: number|null) => void} | null}
  */
-async function runInTerminal(command, cwd, { timeoutMs = 120_000, show = true } = {}) {
-  const v = vscode();
-  if (!v) return null;
-  const term = getTerminal(cwd);
-  if (!term) return null;
-
-  // Shell integration activates a moment after the terminal spawns; give it
-  // a brief window on first use rather than falling back unnecessarily.
-  if (!term.shellIntegration) {
-    await new Promise((resolve) => {
-      const timer = setTimeout(resolve, 3000);
-      const sub = v.window.onDidChangeTerminalShellIntegration?.((e) => {
-        if (e.terminal === term) {
-          clearTimeout(timer);
-          sub?.dispose();
-          resolve();
-        }
-      });
-    });
+function startMirror(command) {
+  try {
+    const m = ensureMirror();
+    if (!m) return null;
+    m.write(`\x1b[1m$ ${command}\x1b[0m\n`);
+    return {
+      write: (chunk) => m.write(chunk),
+      end: (code) => m.write(`${code === 0 ? '' : `\x1b[31m[exit ${code === null ? 'killed' : code}]\x1b[0m\n`}\n`),
+    };
+  } catch {
+    return null; // a display convenience must never fail a command
   }
-  if (!term.shellIntegration) return null; // caller falls back to child_process
+}
 
-  if (show) term.show(true);
-  const execution = term.shellIntegration.executeCommand(command);
-
-  let output = '';
-  const readStream = (async () => {
-    try {
-      for await (const chunk of execution.read()) output += chunk;
-    } catch {
-      // stream ended early — whatever was captured is still useful
-    }
-  })();
-
-  const exitCode = await Promise.race([
-    new Promise((resolve) => {
-      const sub = v.window.onDidEndTerminalShellExecution((e) => {
-        if (e.execution === execution) {
-          sub.dispose();
-          resolve(e.exitCode);
-        }
-      });
-    }),
-    new Promise((resolve) => setTimeout(() => resolve(undefined), timeoutMs)),
-  ]);
-  await Promise.race([readStream, new Promise((r) => setTimeout(r, 1000))]);
-
-  // Strip the shell integration escape sequences VS Code injects, which are
-  // noise to a model reading the output.
-  const clean = output
-    .replace(/\x1b\][0-9]*;[^\x07\x1b]*(\x07|\x1b\\)/g, '')
-    .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')
-    .trim();
-
-  return { ok: true, output: clean, exitCode };
+/** Brings the mirror terminal into view. */
+function show() {
+  ensureMirror()?.terminal.show(true);
 }
 
 function dispose() {
   try {
-    terminal?.dispose();
+    mirror?.terminal.dispose();
   } catch {
     // best-effort
   }
-  terminal = null;
+  mirror = null;
 }
 
-module.exports = { runInTerminal, shellIntegrationAvailable, dispose };
+module.exports = { startMirror, show, dispose };
